@@ -71,6 +71,27 @@ _FORM_FIELDS: tuple[tuple[str, str], ...] = (
 _TAG = re.compile(r"<[^>]+>")
 
 
+@dataclass(frozen=True)
+class QuestionScore:
+    """一题的逐题分记录。
+
+    真实 form 里每题有一组字段，缺一组服务端就无法复算总分：
+
+    * ``perScore<rid>``：该题满分（页面写死的字面量，如实照抄）
+    * ``qscore<rid>``：页面渲染时该题满分的浮点字面量（如 ``100.0``）
+    * ``score<rid>``：**我们要写的**该题得分（text input，提交前由 JS 或人工填）
+    * ``answer<rid>``：该题批语编辑器内容
+    * ``recordTarget<rid>``：该题得分点明细 JSON（无得分点时为空串）
+    """
+
+    rid: str
+    score: int
+    per_score: str = ""
+    q_score: str = ""
+    answer: str = ""
+    record_target: str = ""
+
+
 class WriteError(RuntimeError):
     """写分链路的硬失败：字段缺失、返回不可判、回读不一致。"""
 
@@ -98,8 +119,16 @@ class ScoreWriteRequest:
     upload_enc: str = ""
     answer_wqbid: str = ""
     full_score: int = 100
-    # 页面有**两个** id="status"（value 3 与 0），serialize 会产出两个同名项。
-    extra_status: tuple[str, ...] = ("3", "0")
+    bbs_id: str = ""
+    mooc: str = ""
+    first_header: str = ""
+    grading: str = ""
+    openc: str = ""
+    comment: str = ""
+    questions: tuple[QuestionScore, ...] = ()
+    # 真实页面 id="status" 出现两次：value=3 在 #form1 **之外**，value=0 在 form 之内。
+    # jQuery $("#form1").serialize() 只收 form 内控件，真实请求体只有一项 status=0。
+    status_values: tuple[str, ...] = ("0",)
 
     def validate(self) -> None:
         if not (0 <= int(self.score) <= int(self.full_score)):
@@ -118,11 +147,26 @@ class ScoreWriteRequest:
         ):
             if not str(value).strip():
                 raise WriteError(f"写分参数 {name} 为空")
+        if self.questions:
+            total = sum(q.score for q in self.questions)
+            if total != int(self.score):
+                raise WriteError(
+                    f"逐题分合计 {total} 与总分 {self.score} 不一致，"
+                    "服务端会按逐题分复算，两者必须相等"
+                )
+            for q in self.questions:
+                if not (0 <= q.score <= int(self.full_score)):
+                    raise WriteError(f"题目 {q.rid} 的分数 {q.score} 越界")
+                if int(q.score) != q.score:
+                    raise WriteError(f"题目 {q.rid} 的分数不是整数：{q.score}")
 
 
 def parse_review_form(html: str, *, work_id: str, answer_id: str,
                       score: int) -> ScoreWriteRequest:
     """从批阅页 HTML 抠出隐藏字段，组装成写分请求。
+
+    解析一律**限定在 ``#form1`` 块内**：真实页面在 form 之外也放了同名隐藏项
+    （``id="status"`` 就有一份 value=3 在外面），全页扫会取到错误的那个。
 
     解析失败一律抛 :class:`WriteError`：漏掉 ``enc`` 这类字段的请求会静默失败，
     比直接报错危险得多。
@@ -131,9 +175,10 @@ def parse_review_form(html: str, *, work_id: str, answer_id: str,
     if "save-review" not in text:
         raise WriteError("页面里没有 save-review 表单，可能不是批阅页或会话已失效")
 
+    block = _form_block(text)
     values: dict[str, str] = {}
     for name, elem_id in _FORM_FIELDS:
-        values[name] = _hidden_value(text, elem_id)
+        values[name] = _hidden_value(block, elem_id)
 
     missing = [n for n in ("courseid", "clazzid", "cpi", "enc") if not values.get(n)]
     if missing:
@@ -149,9 +194,97 @@ def parse_review_form(html: str, *, work_id: str, answer_id: str,
         enc=values["enc"],
         upload_time_stamp=values.get("uploadTimeStamp", ""),
         upload_enc=values.get("uploadEnc", ""),
-        answer_wqbid=values.get("answerwqbid", ""),
+        answer_wqbid=_answer_wqbid(block),
         full_score=int(values.get("fullScore") or 100),
+        bbs_id=values.get("bbsid", ""),
+        mooc=values.get("mooc", ""),
+        first_header=values.get("firstHeader", ""),
+        grading=values.get("grading", ""),
+        openc=values.get("openc", ""),
+        comment=_comment_value(block),
+        questions=_questions(block, score=int(score)),
+        status_values=(values.get("status", "0"),),
     )
+
+
+_FORM1_OPEN = re.compile(r"<form\b[^>]*\bid=\"form1\"")
+_RID = re.compile(r'\brid="(\d+)"')
+
+
+def _question_rids(block: str) -> list[str]:
+    """按页面顺序取题目记录 id：批阅页每个题目区块的 ``rid`` 属性。"""
+    rids: list[str] = []
+    for rid in _RID.findall(block):
+        if rid not in rids:
+            rids.append(rid)
+    return rids
+
+
+def _named_value(html: str, name: str) -> str:
+    """按 ``name`` 取控件值（逐题分字段只有 name、没有 id）。"""
+    for tag in re.findall(r"<(?:input|textarea)\b[^>]*>", html):
+        if f'name="{name}"' not in tag:
+            continue
+        m = re.search(r'\bvalue="([^"]*)"', tag)
+        return m.group(1) if m else ""
+    return ""
+
+
+def _textarea_value(html: str, name: str) -> str:
+    """取 ``<textarea name=...>`` 的正文（批语字段在 form 里是空 textarea）。"""
+    m = re.search(
+        rf'<textarea\b[^>]*\bname="{re.escape(name)}"[^>]*>(.*?)</textarea>',
+        html, re.S,
+    )
+    return m.group(1) if m else ""
+
+
+def _questions(block: str, *, score: int) -> tuple[QuestionScore, ...]:
+    """按页面题目区块构造逐题分。
+
+    本作业批阅页只有一个题目记录（整题满分 100），总分全部落在它上面。
+    若页面出现多个 rid，无法从总分推出各题分——抛错让调用方显式构造
+    ``ScoreWriteRequest(questions=...)``，不猜（猜错会让服务端按逐题分复算出错误成绩）。
+    """
+    rids = _question_rids(block)
+    if not rids:
+        raise WriteError("批阅页 #form1 里找不到题目区块的 rid，无法构造逐题分")
+    if len(rids) > 1:
+        raise WriteError(
+            f"批阅页有 {len(rids)} 个题目区块，parse_review_form 无法从总分推出逐题分；"
+            "请显式构造 ScoreWriteRequest(questions=...)"
+        )
+    rid = rids[0]
+    return (QuestionScore(
+        rid=rid,
+        score=int(score),
+        per_score=_named_value(block, f"perScore{rid}"),
+        q_score=_named_value(block, f"qscore{rid}"),
+        answer=_textarea_value(block, f"answer{rid}"),
+        record_target=_named_value(block, f"recordTarget{rid}"),
+    ),)
+
+
+def _answer_wqbid(block: str) -> str:
+    """提交前 JS 把 ``answerwqbid`` 设成「题目记录 id + 逗号」的字面量。
+
+    真实页面里就是 ``$("#answerwqbid").val("99999999,")``（``99999999`` 是该题区块的
+    ``rid``）。照抄这个形状：每个 rid 后跟一个逗号。推导不出来就报错——
+    发空值会被服务端静默拒绝，比报错危险得多。
+    """
+    rids = _question_rids(block)
+    if not rids:
+        raise WriteError('批阅页 #form1 里找不到题目区块的 rid，无法推导 answerwqbid')
+    return "".join(f"{rid}," for rid in rids)
+
+
+def _form_block(html: str) -> str:
+    """截出 ``<form id="form1" …>`` 到它的 ``</form>``，只在这段里找控件。"""
+    m = _FORM1_OPEN.search(html)
+    if m is None:
+        raise WriteError('页面里找不到 id="form1" 的表单，无法解析写分字段')
+    end = html.find("</form>", m.end())
+    return html[m.start():] if end < 0 else html[m.start():end]
 
 
 def _hidden_value(html: str, elem_id: str) -> str:
@@ -164,15 +297,27 @@ def _hidden_value(html: str, elem_id: str) -> str:
     return ""
 
 
+_COMMENT = re.compile(r"<textarea\b[^>]*\bname=\"comment\"[^>]*>(.*?)</textarea>", re.S)
+
+
+def _comment_value(block: str) -> str:
+    """作业批语：真实 form 里是 ``<textarea name="comment">``，空的时候也照样提交。"""
+    m = _COMMENT.search(block)
+    return m.group(1) if m else ""
+
+
 def build_form_body(request: ScoreWriteRequest) -> dict[str, list[str]]:
     """构造 serialized 表单。
 
-    ``status`` 会出现两次（页面两个同 id 元素），这里保留成列表，
+    ``status`` 在真实请求体里只有**一项**（form 内那份 value=0）；
+    form 外的 value=3 不会被 serialize。这里仍保留列表形态，
     传输层按 ``urlencode(doseq=True)`` 展开。
     """
     body: dict[str, list[str]] = {
         "courseid": [request.course_id],
         "clazzid": [request.clazz_id],
+        "bbsid": [request.bbs_id],
+        "mooc": [request.mooc],
         "workId": [request.work_id],
         "workAnswerId": [request.answer_id],
         "enc": [request.enc],
@@ -185,6 +330,9 @@ def build_form_body(request: ScoreWriteRequest) -> dict[str, list[str]]:
         "isRework": ["false"],
         "isWork": ["false"],
         "uploadtype": ["work"],
+        "firstHeader": [request.first_header],
+        "grading": [request.grading],
+        "openc": [request.openc],
         "groupId": ["0"],
         "from": [""],
         "topicid": ["0"],
@@ -204,7 +352,15 @@ def build_form_body(request: ScoreWriteRequest) -> dict[str, list[str]]:
         body["uploadEnc"] = [request.upload_enc]
     if request.answer_wqbid:
         body["answerwqbid"] = [request.answer_wqbid]
-    body["status"] = list(request.extra_status)
+    # 逐题分字段：真实表单里与总分一起提交，服务端按它复算（见题头与 #10）。
+    for q in request.questions:
+        body[f"perScore{q.rid}"] = [q.per_score]
+        body[f"qscore{q.rid}"] = [q.q_score]
+        body[f"score{q.rid}"] = [str(int(q.score))]
+        body[f"answer{q.rid}"] = [q.answer]
+        body[f"recordTarget{q.rid}"] = [q.record_target]
+    body["comment"] = [request.comment]
+    body["status"] = list(request.status_values)
     return body
 
 
@@ -520,8 +676,12 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
             status_code, body = transport(request)  # type: ignore[misc]
             result.outcome = classify_response(status_code, body)
             if not result.outcome.ok:
+                # 业务/HTTP 失败不回读，但仍必须守「相邻写请求 ≥5 秒」：
+                # 连续失败时若跳过 sleep，下一份会立刻发出，等于变相突发。
                 result.error = result.outcome.describe()
                 results.append(result)
+                if index < len(plan.items) - 1:
+                    sleep(plan.min_interval_s)
                 continue
         except Exception as exc:  # noqa: BLE001 - 超时/连接中断都走回读分支
             result.error = f"传输异常：{type(exc).__name__}: {exc}"
