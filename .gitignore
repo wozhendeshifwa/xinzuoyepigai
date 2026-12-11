@@ -1,3 +1,10 @@
 # 本地临时文件：学生数据、下载的作答、实验脚本，一律不入库
 .scratch/
+work.local/
 *.local.md
+config.local.json
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
