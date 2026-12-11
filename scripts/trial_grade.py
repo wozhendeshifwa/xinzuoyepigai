@@ -4,12 +4,18 @@
 因此对真实学生作答运行本脚本前，必须已有用户的外发授权；未获授权时用
 ``--no-grade`` 只渲染并出「未判分」报告。
 
+每份作答**默认判 3 次**并逐得分点比较：最终分相同也可能掩盖点级翻转
+（见 ``docs/research/vision-experiment-2026-12-11.md`` §2.2），所以只有三次
+逐点一致、且无低把握时才标 ``auto_writable=True``。``--runs 1`` 只判一次，
+报告会明确标注「单次判分，不构成稳定性证据」。
+
 用法：
-    python scripts/trial_grade.py <manifest.json> [--no-grade]
+    python scripts/trial_grade.py <manifest.json> [--no-grade] [--runs N]
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -18,20 +24,57 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from xzp import config, grading, pdf, report  # noqa: E402
 
+DEFAULT_RUNS = 3
 
-def main() -> int:
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    do_grade = "--no-grade" not in sys.argv
-    if not args:
-        print(__doc__)
-        return 2
-    manifest_path = Path(args[0])
+
+def build_parser() -> argparse.ArgumentParser:
+    """命令行参数。返回的 ``runs`` 是每份作答的重复判分次数。"""
+    parser = argparse.ArgumentParser(
+        prog="trial_grade.py",
+        description="只读试运行：渲染、多次重复判分、出报告与异常清单。不写平台。",
+    )
+    parser.add_argument("manifest", help="trial_ingest.py 产出的 manifest.json")
+    parser.add_argument("--no-grade", action="store_true",
+                        help="只渲染，不调用模型（未获外发授权时用）")
+    parser.add_argument("--runs", type=int, default=DEFAULT_RUNS,
+                        help=f"每份重复判分次数，默认 {DEFAULT_RUNS}；"
+                             f"少于 {report.MIN_STABILITY_RUNS} 次不构成稳定性证据")
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """解析命令行；``--runs`` 必须 ≥ 1。"""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.runs < 1:
+        parser.error(f"--runs 必须 ≥ 1，收到 {args.runs}")
+    return args
+
+
+def _grade_detail(outcome: grading.RepeatedGradeResult) -> str:
+    """异常清单的细节：一次给全所有原因与分歧点。"""
+    parts = [f"原因：{','.join(outcome.reasons)}"]
+    if outcome.disagreements:
+        parts.append(f"分歧点：{','.join(outcome.disagreements)}")
+    if outcome.failures:
+        parts.append("失败轮次：" + "; ".join(
+            f"r{f.run}#{f.attempt} {f.kind}" for f in outcome.failures))
+    raw = "/".join(f"{run.raw_total:g}" for run in outcome.runs)
+    if raw:
+        parts.append(f"各轮原始分：{raw}")
+    return "；".join(parts)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    manifest_path = Path(args.manifest)
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
     work_id = data["work_id"]
     out_root = manifest_path.parent
+    runs = args.runs
 
     cfg = None
-    if do_grade:
+    if not args.no_grade:
         cfg = config.load_config()
         key_file = Path(r"<本机工作目录>\api_key.txt")
         if not key_file.exists():
@@ -71,36 +114,48 @@ def main() -> int:
                 f"页数 {len(page_paths)} 偏多，需人工确认是否包含非作答页"))
             continue
 
-        if not do_grade:
+        if args.no_grade:
             items.append(report.GradedItem(
                 answer_id=answer_id, work_id=work_id, pages=len(page_paths)))
             continue
 
-        try:
-            result = grading.grade_pages(cfg, page_paths)
-        except Exception as exc:  # noqa: BLE001
+        outcome = grading.grade_repeated(cfg, page_paths, runs=runs)
+        representative = outcome.representative
+        if representative is None:
             exceptions.append(report.ExceptionEntry(
-                answer_id, work_id, "grade", "unparseable_output", str(exc)[:200]))
+                answer_id, work_id, "grade", "unparseable_output",
+                _grade_detail(outcome)[:200]))
             continue
 
         item = report.GradedItem(
-            answer_id=answer_id, work_id=work_id, points=result.points,
-            raw_total=result.raw_total, final_score=result.final_score,
-            confidence=result.confidence, pages=len(page_paths),
+            answer_id=answer_id, work_id=work_id, points=representative.points,
+            raw_total=representative.raw_total,
+            final_score=outcome.final_score,
+            confidence=representative.confidence, pages=len(page_paths),
+            auto_writable=outcome.auto_writable,
+            reasons=list(outcome.reasons),
+            disagreements=list(outcome.disagreements),
+            run_points=[dict(run.points) for run in outcome.runs],
         )
-        if result.low_confidence:
+        # 「只判了一次」是对整批的提醒，不是某位学生要人去平台处理的问题：
+        # 它留在报告的逐份结果与顶部标注里，不进异常清单。
+        blocking = [r for r in outcome.reasons if r != "insufficient_runs"]
+        if blocking:
             exceptions.append(report.ExceptionEntry(
-                answer_id, work_id, "grade", "low_confidence",
-                ",".join(k for k, v in result.confidence.items() if v == "低")))
+                answer_id, work_id, "grade", blocking[0],
+                _grade_detail(outcome)[:200]))
             continue
         items.append(item)
 
-    md = report.build_report(items, exceptions, work_id=work_id)
+    md = report.build_report(items, exceptions, work_id=work_id, runs=runs)
     out = report.write_report(out_root / "report.md", md, items=items,
-                              exceptions=exceptions)
+                              exceptions=exceptions, runs=runs)
+    writable = sum(1 for item in items if item.auto_writable)
     print(f"报告：{out}")
-    print(f"判分 {len(items)} 份，异常 {len(exceptions)} 份，"
-          f"模式：{'判分' if do_grade else '仅渲染（未判分）'}")
+    print(f"判分 {len(items)} 份，可自动写分 {writable} 份，异常 {len(exceptions)} 份，"
+          f"每份 {runs} 次，模式：{'判分' if not args.no_grade else '仅渲染（未判分）'}")
+    if runs < report.MIN_STABILITY_RUNS:
+        print("注意：单次判分，不构成稳定性证据；结果只能当参考。")
     return 0
 
 
