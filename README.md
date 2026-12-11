@@ -19,7 +19,16 @@
 
    客户端命令建议设 `BSK_AUTO_START=0`，避免误触自动启动失败。
 
-3. Python 3.12，需要 `pymupdf`、`Pillow`。
+3. Python 3.12，需要 `pymupdf`、`Pillow`、`openpyxl`（回读成绩表用）。
+
+   本机推荐直接用 DSH 自带的解释器，它已装齐依赖：
+
+   ```powershell
+   $py = "<DSH 安装目录>\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
+   & $py -m unittest discover -s tests -v
+   ```
+
+   用系统 `python` 时若跑 `tests/test_write_path.py` 报 `ModuleNotFoundError: openpyxl`，是缺依赖，不是测试失败。
 
 ## 配置
 
