@@ -32,6 +32,10 @@ class Config:
     model_base_url: str = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
     model_name: str = "qwen3.8-max"
     model_api_key: str | None = None
+    # 外发白名单：只有落在这些目录里的图片才允许发给外部模型。空 = 一张都不发。
+    # 这是「失败关闭」的防误发闸门，不是数据分类器：目录里的东西仍可能是学生作答，
+    # 加目录并不等于获得外发授权（见 ADR-0006）。
+    egress_allowlist: tuple[Path, ...] = ()
 
     @property
     def work_list_url(self) -> str:
@@ -90,6 +94,8 @@ def load_config(path: Path | str | None = None) -> Config:
     if not work_dir.is_absolute():
         work_dir = REPO_ROOT / work_dir
 
+    egress_allowlist = _parse_egress_allowlist(raw.get("egress_allowlist"), path)
+
     return Config(
         course_id=str(raw["course_id"]),
         clazz_id=str(raw["clazz_id"]),
@@ -99,4 +105,31 @@ def load_config(path: Path | str | None = None) -> Config:
         model_base_url=raw.get("model_base_url") or Config.model_base_url,
         model_name=raw.get("model_name") or Config.model_name,
         model_api_key=raw.get("model_api_key") or None,
+        egress_allowlist=egress_allowlist,
     )
+
+
+def _parse_egress_allowlist(raw: object, config_path: Path) -> tuple[Path, ...]:
+    """把配置里的目录列表解析成绝对路径。
+
+    坏形状直接报错而不是忽略：静默丢弃一项白名单，会让用户以为已放行、
+    实际仍被拒绝（或反过来），两种误解都危险。
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ConfigError(
+            f"配置文件 {config_path} 的 egress_allowlist 必须是字符串数组"
+        )
+    roots: list[Path] = []
+    for item in raw:
+        text = item.strip()
+        if not text:
+            raise ConfigError(
+                f"配置文件 {config_path} 的 egress_allowlist 含空字符串"
+            )
+        root = Path(text)
+        if not root.is_absolute():
+            root = REPO_ROOT / root
+        roots.append(root.resolve())
+    return tuple(roots)

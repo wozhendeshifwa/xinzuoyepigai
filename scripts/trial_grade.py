@@ -16,7 +16,9 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -76,12 +78,23 @@ def main(argv: list[str] | None = None) -> int:
     cfg = None
     if not args.no_grade:
         cfg = config.load_config()
-        key_file = Path(r"C:\Users\27263\hw_local_work\api_key.txt")
-        if not key_file.exists():
-            print("缺少本地 api_key.txt；若只想渲染请加 --no-grade")
+        if not cfg.egress_allowlist:
+            print("未配置 egress_allowlist：默认拒绝把作答图发给外部模型。")
+            print("若只想渲染请加 --no-grade；确需外发时在 config.local.json 里"
+                  "显式写出允许的目录（见 ADR-0006）。")
             return 2
-        cfg = config.Config(**{**cfg.__dict__,
-                               "model_api_key": key_file.read_text(encoding="utf-8").strip()})
+        if not cfg.model_api_key:
+            key_path = os.environ.get("XZP_API_KEY_FILE", "")
+            if not key_path:
+                print("缺少模型凭据：在 config.local.json 填 model_api_key，"
+                      "或设 XZP_API_KEY_FILE 指向本地密钥文件。")
+                return 2
+            key_file = Path(key_path)
+            if not key_file.exists():
+                print(f"XZP_API_KEY_FILE 指向的文件不存在：{key_file}")
+                return 2
+            cfg = dataclasses.replace(
+                cfg, model_api_key=key_file.read_text(encoding="utf-8").strip())
 
     items: list[report.GradedItem] = []
     exceptions: list[report.ExceptionEntry] = []
@@ -119,6 +132,11 @@ def main(argv: list[str] | None = None) -> int:
                 answer_id=answer_id, work_id=work_id, pages=len(page_paths)))
             continue
 
+        try:
+            grading.ensure_egress_allowed(cfg, page_paths)
+        except grading.GradingError as exc:
+            print(f"外发白名单拒绝，整轮停止：{exc}")
+            return 2
         outcome = grading.grade_repeated(cfg, page_paths, runs=runs)
         representative = outcome.representative
         if representative is None:
