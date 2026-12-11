@@ -1,0 +1,502 @@
+{
+  "model": "qwen3.8-max",
+  "temperature": 0,
+  "rounds_per_sample": 3,
+  "samples": [
+    {
+      "name": "s1_good",
+      "synthetic": true,
+      "ground_truth": {
+        "19": {
+          "decided": true,
+          "note": "三种封装全对"
+        },
+        "22": {
+          "decided": true,
+          "note": "步骤与六项结果全对，含 N2 等距不改"
+        },
+        "24": {
+          "decided": true,
+          "note": "AS-PATH + 含本 AS 号判无效"
+        },
+        "28": {
+          "decided": true,
+          "note": "NAT 配置与六个 IP 全对"
+        },
+        "30": {
+          "decided": true,
+          "note": "三要点齐全"
+        }
+      },
+      "runs": [
+        {
+          "round": 1,
+          "ok": true,
+          "points": {
+            "S19.1": "full",
+            "S19.2": "full",
+            "S19.3": "full",
+            "S19.4": "full",
+            "S22.1": "full",
+            "S22.2": "full",
+            "S22.3": "partial",
+            "S22.4": "full",
+            "S22.5": "full",
+            "S22.6": "full",
+            "S22.7": "full",
+            "S22.8": "full",
+            "S22.9": "full",
+            "S24.1": "full",
+            "S24.2": "full",
+            "S24.3": "full",
+            "S24.4": "full",
+            "S28.1": "full",
+            "S28.2": "full",
+            "S28.3": "full",
+            "S28.4": "full",
+            "S28.5": "full",
+            "S28.6": "full",
+            "S28.7": "full",
+            "S28.8": "full",
+            "S30.1": "full",
+            "S30.2": "full",
+            "S30.3": "partial",
+            "S30.4": "full"
+          },
+          "confidence": {
+            "19": "高",
+            "22": "中",
+            "24": "高",
+            "28": "高",
+            "30": "中"
+          },
+          "raw_total": 95.5,
+          "final_score": 97,
+          "seconds": 247.5
+        },
+        {
+          "round": 2,
+          "ok": true,
+          "points": {
+            "S19.1": "full",
+            "S19.2": "full",
+            "S19.3": "full",
+            "S19.4": "full",
+            "S22.1": "full",
+            "S22.2": "full",
+            "S22.3": "full",
+            "S22.4": "full",
+            "S22.5": "full",
+            "S22.6": "full",
+            "S22.7": "full",
+            "S22.8": "full",
+            "S22.9": "full",
+            "S24.1": "full",
+            "S24.2": "full",
+            "S24.3": "full",
+            "S24.4": "full",
+            "S28.1": "full",
+            "S28.2": "full",
+            "S28.3": "full",
+            "S28.4": "full",
+            "S28.5": "full",
+            "S28.6": "full",
+            "S28.7": "full",
+            "S28.8": "full",
+            "S30.1": "full",
+            "S30.2": "full",
+            "S30.3": "partial",
+            "S30.4": "full"
+          },
+          "confidence": {
+            "19": "高",
+            "22": "中",
+            "24": "高",
+            "28": "高",
+            "30": "中"
+          },
+          "raw_total": 98.0,
+          "final_score": 97,
+          "seconds": 172.8
+        },
+        {
+          "round": 3,
+          "ok": true,
+          "points": {
+            "S19.1": "full",
+            "S19.2": "full",
+            "S19.3": "full",
+            "S19.4": "full",
+            "S22.1": "full",
+            "S22.2": "full",
+            "S22.3": "full",
+            "S22.4": "full",
+            "S22.5": "full",
+            "S22.6": "full",
+            "S22.7": "full",
+            "S22.8": "full",
+            "S22.9": "full",
+            "S24.1": "full",
+            "S24.2": "full",
+            "S24.3": "full",
+            "S24.4": "full",
+            "S28.1": "full",
+            "S28.2": "full",
+            "S28.3": "full",
+            "S28.4": "full",
+            "S28.5": "full",
+            "S28.6": "full",
+            "S28.7": "full",
+            "S28.8": "full",
+            "S30.1": "full",
+            "S30.2": "full",
+            "S30.3": "partial",
+            "S30.4": "full"
+          },
+          "confidence": {
+            "19": "高",
+            "22": "中",
+            "24": "高",
+            "28": "高",
+            "30": "中"
+          },
+          "raw_total": 98.0,
+          "final_score": 97,
+          "seconds": 122.5
+        }
+      ],
+      "aggregate": {
+        "usable": true,
+        "runs_ok": 3,
+        "points_compared": 29,
+        "points_unstable": [
+          "S22.3"
+        ],
+        "raw_total_values": [
+          95.5,
+          98.0
+        ],
+        "raw_total_spread": 2.5,
+        "final_scores": [
+          97
+        ],
+        "all_rounds_identical": false
+      }
+    },
+    {
+      "name": "s2_mixed",
+      "synthetic": true,
+      "ground_truth": {
+        "19": {
+          "decided": false,
+          "note": "BGP 错写成 UDP"
+        },
+        "22": {
+          "decided": false,
+          "note": "N2/N5 误改，N3 答案错"
+        },
+        "24": {
+          "decided": false,
+          "note": "答成 AS 路径长度选路，未答环路检测"
+        },
+        "28": {
+          "decided": false,
+          "note": "只开 R2；缺端口；IP 部分正确"
+        },
+        "30": {
+          "decided": true,
+          "note": "结论对但要点很少"
+        }
+      },
+      "runs": [
+        {
+          "round": 1,
+          "ok": true,
+          "points": {
+            "S19.1": "full",
+            "S19.2": "full",
+            "S19.3": "none",
+            "S19.4": "none",
+            "S22.1": "full",
+            "S22.2": "full",
+            "S22.3": "none",
+            "S22.4": "full",
+            "S22.5": "none",
+            "S22.6": "none",
+            "S22.7": "full",
+            "S22.8": "none",
+            "S22.9": "full",
+            "S24.1": "partial",
+            "S24.2": "none",
+            "S24.3": "none",
+            "S24.4": "none",
+            "S28.1": "none",
+            "S28.2": "partial",
+            "S28.3": "full",
+            "S28.4": "full",
+            "S28.5": "full",
+            "S28.6": "full",
+            "S28.7": "full",
+            "S28.8": "full",
+            "S30.1": "partial",
+            "S30.2": "none",
+            "S30.3": "none",
+            "S30.4": "partial"
+          },
+          "confidence": {
+            "19": "高",
+            "22": "高",
+            "24": "中",
+            "28": "高",
+            "30": "中"
+          },
+          "raw_total": 49.0,
+          "final_score": 81,
+          "seconds": 180.2
+        },
+        {
+          "round": 2,
+          "ok": true,
+          "points": {
+            "S19.1": "full",
+            "S19.2": "full",
+            "S19.3": "none",
+            "S19.4": "none",
+            "S22.1": "full",
+            "S22.2": "full",
+            "S22.3": "none",
+            "S22.4": "full",
+            "S22.5": "none",
+            "S22.6": "none",
+            "S22.7": "full",
+            "S22.8": "none",
+            "S22.9": "full",
+            "S24.1": "partial",
+            "S24.2": "none",
+            "S24.3": "none",
+            "S24.4": "none",
+            "S28.1": "none",
+            "S28.2": "partial",
+            "S28.3": "full",
+            "S28.4": "full",
+            "S28.5": "full",
+            "S28.6": "full",
+            "S28.7": "full",
+            "S28.8": "full",
+            "S30.1": "partial",
+            "S30.2": "none",
+            "S30.3": "none",
+            "S30.4": "partial"
+          },
+          "confidence": {
+            "19": "高",
+            "22": "高",
+            "24": "中",
+            "28": "高",
+            "30": "中"
+          },
+          "raw_total": 49.0,
+          "final_score": 81,
+          "seconds": 207.4
+        },
+        {
+          "round": 3,
+          "ok": false,
+          "error": "RemoteDisconnected: Remote end closed connection without response",
+          "seconds": 65.6
+        }
+      ],
+      "aggregate": {
+        "usable": true,
+        "runs_ok": 2,
+        "points_compared": 29,
+        "points_unstable": [],
+        "raw_total_values": [
+          49.0
+        ],
+        "raw_total_spread": 0.0,
+        "final_scores": [
+          81
+        ],
+        "all_rounds_identical": true
+      }
+    },
+    {
+      "name": "s3_sparse",
+      "synthetic": true,
+      "ground_truth": {
+        "19": {
+          "decided": false,
+          "note": "只答三分之一"
+        },
+        "22": {
+          "decided": false,
+          "note": "未作答"
+        },
+        "24": {
+          "decided": false,
+          "note": "只给结论无依据"
+        },
+        "28": {
+          "decided": false,
+          "note": "无 IP 值"
+        },
+        "30": {
+          "decided": false,
+          "note": "整题缺失"
+        }
+      },
+      "runs": [
+        {
+          "round": 1,
+          "ok": true,
+          "points": {
+            "S19.1": "full",
+            "S19.2": "none",
+            "S19.3": "none",
+            "S19.4": "none",
+            "S22.1": "none",
+            "S22.2": "none",
+            "S22.3": "none",
+            "S22.4": "none",
+            "S22.5": "none",
+            "S22.6": "none",
+            "S22.7": "none",
+            "S22.8": "none",
+            "S22.9": "none",
+            "S24.1": "none",
+            "S24.2": "none",
+            "S24.3": "none",
+            "S24.4": "partial",
+            "S28.1": "partial",
+            "S28.2": "none",
+            "S28.3": "none",
+            "S28.4": "none",
+            "S28.5": "none",
+            "S28.6": "none",
+            "S28.7": "none",
+            "S28.8": "none",
+            "S30.1": "none",
+            "S30.2": "none",
+            "S30.3": "none",
+            "S30.4": "none"
+          },
+          "confidence": {
+            "19": "高",
+            "22": "高",
+            "24": "中",
+            "28": "中",
+            "30": "高"
+          },
+          "raw_total": 6.5,
+          "final_score": 16,
+          "seconds": 144.9
+        },
+        {
+          "round": 2,
+          "ok": true,
+          "points": {
+            "S19.1": "full",
+            "S19.2": "none",
+            "S19.3": "none",
+            "S19.4": "none",
+            "S22.1": "none",
+            "S22.2": "none",
+            "S22.3": "none",
+            "S22.4": "none",
+            "S22.5": "none",
+            "S22.6": "none",
+            "S22.7": "none",
+            "S22.8": "none",
+            "S22.9": "none",
+            "S24.1": "none",
+            "S24.2": "none",
+            "S24.3": "none",
+            "S24.4": "partial",
+            "S28.1": "partial",
+            "S28.2": "none",
+            "S28.3": "none",
+            "S28.4": "none",
+            "S28.5": "none",
+            "S28.6": "none",
+            "S28.7": "none",
+            "S28.8": "none",
+            "S30.1": "none",
+            "S30.2": "none",
+            "S30.3": "none",
+            "S30.4": "none"
+          },
+          "confidence": {
+            "19": "高",
+            "22": "高",
+            "24": "中",
+            "28": "中",
+            "30": "高"
+          },
+          "raw_total": 6.5,
+          "final_score": 16,
+          "seconds": 83.1
+        },
+        {
+          "round": 3,
+          "ok": true,
+          "points": {
+            "S19.1": "full",
+            "S19.2": "none",
+            "S19.3": "none",
+            "S19.4": "none",
+            "S22.1": "none",
+            "S22.2": "none",
+            "S22.3": "none",
+            "S22.4": "none",
+            "S22.5": "none",
+            "S22.6": "none",
+            "S22.7": "none",
+            "S22.8": "none",
+            "S22.9": "none",
+            "S24.1": "none",
+            "S24.2": "none",
+            "S24.3": "none",
+            "S24.4": "partial",
+            "S28.1": "partial",
+            "S28.2": "none",
+            "S28.3": "none",
+            "S28.4": "none",
+            "S28.5": "none",
+            "S28.6": "none",
+            "S28.7": "none",
+            "S28.8": "none",
+            "S30.1": "none",
+            "S30.2": "none",
+            "S30.3": "none",
+            "S30.4": "none"
+          },
+          "confidence": {
+            "19": "高",
+            "22": "高",
+            "24": "中",
+            "28": "中",
+            "30": "高"
+          },
+          "raw_total": 6.5,
+          "final_score": 16,
+          "seconds": 109.8
+        }
+      ],
+      "aggregate": {
+        "usable": true,
+        "runs_ok": 3,
+        "points_compared": 29,
+        "points_unstable": [],
+        "raw_total_values": [
+          6.5
+        ],
+        "raw_total_spread": 0.0,
+        "final_scores": [
+          16
+        ],
+        "all_rounds_identical": true
+      }
+    }
+  ]
+}
