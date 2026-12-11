@@ -1,0 +1,21 @@
+<!-- 真实批阅页 #form1 之前的那批同名隐藏项（标识全部置换为假值）。
+     用途：与 review_work_form1.html 拼成完整页面，验证解析只取 #form1 之内的控件。
+     真实页面里 id="status" 出现两次：这一份 value=3 在 form 开标签之前，form 内那份是 value=0。
+     jQuery $("#form1").serialize() 只序列化 form 内的控件，所以真实请求体只带 status=0。 -->
+<input type="hidden" id="stuRealName" value="假姓名">
+<input type="hidden" id="_title" value="第5章第2次作业">
+<input type="hidden" id="courseid" value="100000001">
+<input type="hidden" id="clazzid" value="200000002">
+<input type="hidden" id="blankobj" value="1">
+<input type="hidden" id="fid" value="586">
+<input type="hidden" id="uploadTimeStamp" value="1700000000000">
+<input type="hidden" id="uploadEnc" value="uploadEnc_fake_0002">
+<input type="hidden" id="uploadUid" value="237334659">
+<input type="hidden" id="status" name="status" value="3">
+<input type="hidden" id="isChaoXingstudy" value="false">
+<input type="hidden" id="workDue" value="false">
+<input type="hidden" id="libraryCourseId" value="100000001">
+<input type="hidden" id="passingStandard" value="0">
+<input type="hidden" id="aiRemarkEnc" name="aiRemarkEnc" value="aiRemarkEnc_fake_0004">
+<input type="hidden" id="showAIRegenerateBtn" value="1">
+<input type="hidden" id="viewAnswerIds" value="[33333333]">
