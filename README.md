@@ -97,6 +97,21 @@ results = write.execute(
 
 间隔默认串行、每人之间 ≥5 秒。**这是依不可逆风险拍的保守值，不是平台实测的安全频率。**
 
+## 只读试运行
+
+```powershell
+$env:BSK_AUTO_START = "0"
+python scripts\trial_ingest.py <workId> [人数]
+python scripts\trial_grade.py <manifest.json> --no-grade   # 只渲染，不判分
+```
+
+`trial_ingest.py` 只做取数 + 下载 + 渲染，产出 `manifest.json`。
+`trial_grade.py` 默认会调用视觉模型；**对真实学生作答运行前必须已有外发授权**，
+未获授权时用 `--no-grade`。两者都不写平台，产出落在 `work_dir/`（已 gitignore）。
+
+报告与异常清单由 `src/xzp/report.py` 生成：报告只含平台 `answerId`、分数与把握度，
+不含姓名学号；异常清单逐条给出「要去平台做什么」。
+
 ## 隐私边界
 
 - 学生姓名、学号、作答、成绩只在本地处理，不进 git、不进议题。
@@ -115,6 +130,7 @@ src/xzp/
   rubric.py    评分细则的可执行版本与 75–98 映射
   grading.py   视觉模型调用与结构化输出解析
   write.py     写分请求构造、成败判定、回读对账（默认 dry-run）
+  report.py    试运行报告与异常清单
 tests/         离线单测
 scripts/       手工验证脚本
 ```
