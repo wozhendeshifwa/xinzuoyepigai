@@ -28,6 +28,9 @@ SAVE_REVIEW_PATH = "/mooc2-ans/work/library/save-review"
 # **这是依不可逆风险拍的值，不是平台实测的安全频率**，没有证据表明 5 秒足够或必要。
 DEFAULT_MIN_INTERVAL_S = 5.0
 
+# ADR-0002：连续 3 份写分失败即中止整批——不可逆写分不能一直错下去。
+DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
+
 # 批阅页里 id 与 name 不一致的字段（HTML 实测如此），构造 body 时按 name 取 id 的值。
 _FORM_FIELDS: tuple[tuple[str, str], ...] = (
     ("courseid", "courseId"),
@@ -477,6 +480,8 @@ class ReconcileResult:
 _SCORE_HEADER_HINTS = ("其它总得分", "总得分", "总分", "分数")
 _STATUS_HEADER_HINTS = ("状态",)
 _NO_HEADER_HINTS = ("学号", "学号/工号")
+_SUBMIT_TIME_HEADER = "提交时间"
+_REVIEW_TIME_HEADER = "批阅时间"
 
 
 def _warn_degraded_score_column() -> None:
@@ -524,13 +529,19 @@ def parse_grade_xlsx(path: Path | str) -> dict[str, ReadbackRow]:
     if col_no is None:
         raise WriteError("成绩表主表头行里找不到学号列")
 
-    col_score = col_status = None
+    col_score = col_status = col_submit = col_review = None
     for r_idx in range(header_row, min(ws.max_row, header_row + 2) + 1):
         for i, cell in enumerate([str(c.value or "").strip() for c in ws[r_idx]], 1):
             if col_score is None and "其它总得分" in cell:
                 col_score = i
             if col_status is None and any(h == cell for h in _STATUS_HEADER_HINTS):
                 col_status = i
+            # 提交/批阅时间同样按表头定位，不写死 row[11]/row[12]：
+            # 平台改版插入列后，硬编码会静默把别的数据当时间。
+            if col_submit is None and _SUBMIT_TIME_HEADER in cell:
+                col_submit = i
+            if col_review is None and _REVIEW_TIME_HEADER in cell:
+                col_review = i
     if col_status is None:
         for i, cell in enumerate([str(c.value or "").strip() for c in ws[header_row]], 1):
             if any(h in cell for h in _STATUS_HEADER_HINTS):
@@ -558,8 +569,8 @@ def parse_grade_xlsx(path: Path | str) -> dict[str, ReadbackRow]:
         raw_score = row[col_score - 1]
         score = None if raw_score in (None, "") else float(raw_score)
         status = str(row[col_status - 1] or "").strip() if col_status else ""
-        submit_time = str(row[11] or "").strip() if len(row) > 11 else ""
-        review_time = str(row[12] or "").strip() if len(row) > 12 else ""
+        submit_time = str(row[col_submit - 1] or "").strip() if col_submit else ""
+        review_time = str(row[col_review - 1] or "").strip() if col_review else ""
         out[student_no] = ReadbackRow(
             student_no=student_no,
             score=score,
@@ -647,7 +658,9 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
             transport: Transport | None = None, dry_run: bool = True,
             readback: Callable[[], Mapping[str, ReadbackRow]] | None = None,
             sleep: Callable[[float], None] = time.sleep,
-            log: Callable[[str], None] = print) -> list[WriteResult]:
+            log: Callable[[str], None] = print,
+            max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
+            ) -> list[WriteResult]:
     """按计划串行执行。
 
     ``dry_run=True``（默认）时**不调用 transport，不发任何请求**，只打印将要做什么。
@@ -663,6 +676,7 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
         raise WriteError("dry_run=False 必须显式注入 readback：写完必须回读对账")
 
     results: list[WriteResult] = []
+    consecutive_failures = 0
     for index, item in enumerate(plan.items):
         if dry_run:
             log(f"[dry-run] 将写 {item.student_no} / {item.answer_id} -> {item.score} 分")
@@ -680,6 +694,11 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
                 # 连续失败时若跳过 sleep，下一份会立刻发出，等于变相突发。
                 result.error = result.outcome.describe()
                 results.append(result)
+                consecutive_failures += 1
+                if consecutive_failures >= max_consecutive_failures:
+                    log(f"[中止] 连续 {consecutive_failures} 份写分失败，达到熔断阈值；"
+                        "停止整批，剩余作答不写。")
+                    break
                 if index < len(plan.items) - 1:
                     sleep(plan.min_interval_s)
                 continue
@@ -693,6 +712,11 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
             result.error = (result.error + "；" if result.error else "") + \
                 f"回读失败：{type(exc).__name__}: {exc}"
         results.append(result)
+        consecutive_failures = 0 if result.confirmed else consecutive_failures + 1
+        if consecutive_failures >= max_consecutive_failures:
+            log(f"[中止] 连续 {consecutive_failures} 份写分失败，达到熔断阈值；"
+                "停止整批，剩余作答不写。")
+            break
 
         if index < len(plan.items) - 1:
             sleep(plan.min_interval_s)
