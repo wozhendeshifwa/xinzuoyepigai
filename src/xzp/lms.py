@@ -107,14 +107,21 @@ def parse_answer_block(html: str) -> list[Attachment]:
 
 
 def parse_assignment_list(html: str) -> list[Assignment]:
-    """从课程作业列表页解析每次作业。"""
+    """从课程作业列表页解析每次作业。
+
+    **未在真实页面上验证**：作业列表页的 HTML 没有落过盘，本函数按课堂页
+    可见结构（每个作业一块、含 `review-work` 链接与 Unreview/submitted/
+    unsubmitted 计数）写成。单测用的是构造的 HTML。首次真实使用前应先把
+    列表页 HTML 落盘核对，否则可能静默返回空列表。
+    """
     results: list[Assignment] = []
     # 每个作业是一个含 Review 链接的块。
     for chunk in re.split(r"(?=<li[^>]*class=\"[^\"]*work)", html):
         href = re.search(r'href="([^"]*review-work[^"]*)"', chunk)
         if not href:
             continue
-        wid = re.search(r"[?&]workId=(\d+)", href.group(1))
+        # HTML 里的查询串常被转义成 &amp;，两种写法都要认。
+        wid = re.search(r"[?&](?:amp;)?workId=(\d+)", href.group(1))
         if not wid:
             continue
         title = re.search(r'class="[^"]*title[^"]*"[^>]*>([^<]+)<', chunk)

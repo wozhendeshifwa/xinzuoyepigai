@@ -10,7 +10,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from xzp import rubric  # noqa: E402
 from xzp.grading import GradingError, parse_response  # noqa: E402
-from xzp.lms import parse_answer_block, parse_mark_list, parse_status_json  # noqa: E402
+from xzp.lms import (  # noqa: E402
+    parse_answer_block,
+    parse_assignment_list,
+    parse_mark_list,
+    parse_status_json,
+)
 
 # 全部是伪造数据：姓名、学号、objectid 都不是真实值。
 REVIEW_HTML = """
@@ -116,6 +121,44 @@ class MarkListTests(unittest.TestCase):
         self.assertEqual(rows[0].answer_id, "22222222")
         self.assertEqual(rows[0].status, "待批")
         self.assertEqual(rows[0].submit_ip, "10.0.0.1")
+
+
+ASSIGNMENT_LIST_HTML = """
+<html><body><ul>
+  <li class="work-item">
+    <div class="title">第5章第2次作业</div>
+    <p>Time：12-06 19:13 to 12-20 23:59</p>
+    <p>18 Unreview 18 submitted 80 unsubmitted</p>
+    <a href="/mooc2-ans/work/library/review-work?courseid=1&amp;clazzid=2&amp;workId=44444444">Review</a>
+  </li>
+  <li class="work-item">
+    <div class="title">第5章第1次作业</div>
+    <p>96 Unreview 96 submitted 2 unsubmitted</p>
+    <a href="/mooc2-ans/work/library/review-work?courseid=1&amp;clazzid=2&amp;workId=55555555">Review</a>
+  </li>
+</ul></body></html>
+"""
+
+
+class AssignmentListTests(unittest.TestCase):
+    """注意：真实作业列表页 HTML 未落盘，这里用的是构造的 HTML。"""
+
+    def test_parses_work_items(self):
+        rows = parse_assignment_list(ASSIGNMENT_LIST_HTML)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0].work_id, "44444444")
+        self.assertEqual(rows[0].submitted, 18)
+        self.assertEqual(rows[0].total, 98)
+        self.assertEqual(rows[1].submitted, 96)
+        self.assertEqual(rows[1].total, 98)
+
+    def test_ignores_chunk_without_review_link(self):
+        html = '<li class="work-item"><div class="title">无链接</div></li>'
+        self.assertEqual(parse_assignment_list(html), [])
+
+    def test_ignores_review_link_without_workid(self):
+        html = '<li class="work"><a href="/x/review-work?courseid=1">Review</a></li>'
+        self.assertEqual(parse_assignment_list(html), [])
 
 
 class StatusJsonTests(unittest.TestCase):
