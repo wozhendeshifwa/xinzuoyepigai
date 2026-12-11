@@ -34,6 +34,21 @@ class Config:
     model_api_key: str | None = None
 
     @property
+    def work_list_url(self) -> str:
+        """课程作业列表页。
+
+        真实形态（2026-12 落盘核对）::
+
+            https://mooc2-ans.chaoxing.com/mooc2-ans/work/list
+                ?courseid=…&clazzid=…&cpi=…
+        """
+        base = "https://mooc2-ans.chaoxing.com/mooc2-ans/work/list"
+        return (
+            f"{base}?courseid={self.course_id}&clazzid={self.clazz_id}"
+            f"&cpi={self.cpi}"
+        )
+
+    @property
     def review_work_url(self) -> str:
         base = "https://mooc2-ans.chaoxing.com/mooc2-ans/work/library/review-work"
         return (

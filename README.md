@@ -19,7 +19,16 @@
 
    客户端命令建议设 `BSK_AUTO_START=0`，避免误触自动启动失败。
 
-3. Python 3.12，需要 `pymupdf`、`Pillow`。
+3. Python 3.12，需要 `pymupdf`、`Pillow`、`openpyxl`（回读成绩表用）。
+
+   本机推荐直接用 DSH 自带的解释器，它已装齐依赖：
+
+   ```powershell
+   $py = "C:\Users\27263\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
+   & $py -m unittest discover -s tests -v
+   ```
+
+   用系统 `python` 时若跑 `tests/test_write_path.py` 报 `ModuleNotFoundError: openpyxl`，是缺依赖，不是测试失败。
 
 ## 配置
 
@@ -95,7 +104,9 @@ results = write.execute(
 | 超时/连接中断 | 未知 | **先回读**；一致则记成功，否则异常，不盲重发 |
 | 回读缺行 / 未批 / 数值不等 | 失败 | 三种原因分开记录 |
 
-间隔默认串行、每人之间 ≥5 秒。**这是依不可逆风险拍的保守值，不是平台实测的安全频率。**
+间隔默认串行、每人之间 ≥5 秒，连续 3 份失败即中止整批（ADR-0002）。**这些是依不可逆风险拍的保守值，不是平台实测的安全频率。**
+
+进度按「作答 + 提交版本」落 `work_dir/state/<workId>.json`（`src/xzp/state.py`），重启后已确认的跳过、版本变化作废旧结论；状态文件损坏即停机，不猜。`execute()` 支持注入 `max_consecutive_failures` 调整熔断阈值。
 
 ## 只读试运行
 
@@ -109,8 +120,14 @@ python scripts\trial_grade.py <manifest.json> --no-grade   # 只渲染，不判�
 `trial_grade.py` 默认会调用视觉模型；**对真实学生作答运行前必须已有外发授权**，
 未获授权时用 `--no-grade`。两者都不写平台，产出落在 `work_dir/`（已 gitignore）。
 
+`trial_grade.py` 默认对每份作答独立判分 3 次（`--runs N` 可调），按 **29 个得分点**判一致性：
+任一点档位翻转即 `auto_writable=False`，**最终分相同不能放行**（实测 95.5/98.0/98.0 三次都映射到 97，但 `S22.3` 有一次翻转）。
+单次运行（`--runs 1`）明确标注「不构成稳定性证据」。
+
 报告与异常清单由 `src/xzp/report.py` 生成：报告只含平台 `answerId`、分数与把握度，
-不含姓名学号；异常清单逐条给出「要去平台做什么」。
+不含姓名学号；异常清单逐条给出「要去平台做什么」。按 ADR-0003，清单落
+`work_dir/exceptions/<workId>/<时间戳>.{md,json}`（每轮一份不覆盖），人就地改 JSON 里的
+`handled: true` 标记已处理；提交版本变化会无视 `handled` 重新处理。
 
 ## 隐私边界
 
@@ -130,7 +147,8 @@ src/xzp/
   rubric.py    评分细则的可执行版本与 75–98 映射
   grading.py   视觉模型调用与结构化输出解析
   write.py     写分请求构造、成败判定、回读对账（默认 dry-run）
-  report.py    试运行报告与异常清单
+  report.py    试运行报告、异常清单与持久化
+  state.py     处理状态落盘：断点恢复与版本去重
 tests/         离线单测
 scripts/       手工验证脚本
 ```

@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import base64
 import json
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib import request
 
-from . import rubric
+from . import report, rubric
 from .config import Config
 
 PROMPT_HEADER = """你是一位计算机网络课程的助教，正在按给定的评分细则判分。
@@ -127,7 +128,13 @@ def parse_response(text: str) -> tuple[dict[str, str], dict[str, str], str]:
 
 def grade_pages(config: Config, images: list[Path]) -> GradeResult:
     """判分一张或多张作答图。"""
-    text = call_model(config, images)
+    return _grade_once(config, images, call_model)
+
+
+def _grade_once(config: Config, images: list[Path],
+                call: Callable[[Config, list[Path]], str]) -> GradeResult:
+    """一次独立判分。``call`` 可注入，测试因此不联网、不需要凭据。"""
+    text = call(config, images)
     points, confidence, notes = parse_response(text)
     raw = rubric.raw_score(points)
     return GradeResult(
@@ -137,4 +144,130 @@ def grade_pages(config: Config, images: list[Path]) -> GradeResult:
         final_score=rubric.map_to_target(raw),
         notes=notes,
         model=config.model_name,
+    )
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    """传输层偶发失败（对端断开、超时、连接错误），不是模型分歧。
+
+    见 ``docs/research/vision-experiment-2026-12-11.md`` §2.4 / §5.5：这类失败
+    应对**只读判分**重试一次，不计入一致性统计。
+    """
+    return isinstance(exc, (ConnectionError, TimeoutError, OSError))
+
+
+@dataclass
+class RunFailure:
+    """一次判分失败（重试后仍失败）。不参与一致性统计，但要留痕。"""
+
+    run: int
+    attempt: int
+    kind: str          # transport | output
+    error: str
+
+
+#: 稳定性判定所需的最少轮次。唯一定义在 :mod:`xzp.report`（判定口径与展示共用
+#: 一份，避免两处漂移）；研究文件 §5.2 的口径是「三次重复调用」。
+MIN_STABILITY_RUNS = report.MIN_STABILITY_RUNS
+
+#: 原因的固定排列顺序，便于报告与 JSON 稳定可读。
+REPEAT_REASON_ORDER: tuple[str, ...] = (
+    "insufficient_runs",
+    "unparseable_output",
+    "missing_points",
+    "question_set_mismatch",
+    "low_confidence",
+    "point_disagreement",
+)
+
+
+@dataclass
+class RepeatedGradeResult:
+    """N 次独立判分的聚合判定。
+
+    ``representative`` 只用于报告展示与人工抽检，**不是**写分授权；是否可自动
+    写分只看 ``auto_writable``。
+    """
+
+    runs: list[GradeResult] = field(default_factory=list)
+    failures: list[RunFailure] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+    disagreements: list[str] = field(default_factory=list)
+
+    @property
+    def auto_writable(self) -> bool:
+        return not self.reasons
+
+    @property
+    def representative(self) -> GradeResult | None:
+        return self.runs[0] if self.runs else None
+
+    @property
+    def final_score(self) -> int | None:
+        representative = self.representative
+        return representative.final_score if representative is not None else None
+
+
+def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
+                   call: Callable[[Config, list[Path]], str] | None = None,
+                   retries: int = 1) -> RepeatedGradeResult:
+    """同一组作答图独立判分 N 次，按得分点判定是否可自动写分。
+
+    判定口径照 ``docs/research/vision-experiment-2026-12-11.md`` §5，不得只看
+    最终分：75–98 映射会抹平原始分差（实测 95.5/98.0/98.0 三次都映射成 97，
+    但 ``S22.3`` 有一次档位翻转）。
+
+    任一轮漏得分点、题号集合不一致、输出不可解析或任一题把握为「低」，或任
+    一得分点档位翻转，都判 ``auto_writable=False``；轮次少于
+    :data:`MIN_STABILITY_RUNS` 时同样不构成稳定性证据。
+    """
+    if runs < 1:
+        raise ValueError(f"runs 必须 ≥ 1，收到 {runs}")
+    call = call or call_model
+
+    graded: list[GradeResult] = []
+    failures: list[RunFailure] = []
+    for run_index in range(1, runs + 1):
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                graded.append(_grade_once(config, images, call))
+            except Exception as exc:  # noqa: BLE001 - 分类后统一进异常清单
+                transport = _is_transport_error(exc)
+                if transport and attempt <= retries:
+                    continue  # 只读判分，可安全重试该次
+                failures.append(RunFailure(
+                    run=run_index, attempt=attempt,
+                    kind="transport" if transport else "output",
+                    error=f"{type(exc).__name__}: {exc}",
+                ))
+                break
+            break
+
+    found: set[str] = set()
+    if runs < MIN_STABILITY_RUNS:
+        found.add("insufficient_runs")
+    if failures:
+        found.add("unparseable_output")
+
+    expected_questions = {p.question for p in rubric.POINTS}
+    expected_points = [p.id for p in rubric.POINTS]
+    for result in graded:
+        if any(point_id not in result.points for point_id in expected_points):
+            found.add("missing_points")
+        if set(result.confidence) != expected_questions:
+            found.add("question_set_mismatch")
+        if result.low_confidence:
+            found.add("low_confidence")
+
+    disagreements = report.find_point_disagreements([r.points for r in graded])
+    if disagreements and "missing_points" not in found:
+        found.add("point_disagreement")
+
+    return RepeatedGradeResult(
+        runs=graded,
+        failures=failures,
+        reasons=[reason for reason in REPEAT_REASON_ORDER if reason in found],
+        disagreements=disagreements,
     )
