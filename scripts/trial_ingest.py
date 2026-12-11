@@ -37,8 +37,14 @@ def main() -> int:
     try:
         api.prepare()
         rows = api.list_submissions(work_id)
-        candidates = [r for r in rows if r.answer_id]
-        print(f"名单 {len(rows)} 行，带 answerId 的 {len(candidates)} 行")
+        # 先筛「有提交」：有 workAnswerId 且状态为待批/已批；未交的即便有
+        # answerId 也不算，进去只会拿到空附件。是否真的可评分，取决于后面
+        # 能不能取到可读附件，那一层由 get_answer_attachment 判。
+        candidates = [r for r in rows if r.has_submission]
+        print(
+            f"名单 {len(rows)} 行，有提交 {len(candidates)} 行，"
+            f"未交 {sum(1 for r in rows if not r.has_submission)} 行"
+        )
 
         processed = 0
         for row in candidates:

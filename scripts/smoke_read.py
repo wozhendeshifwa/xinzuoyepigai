@@ -24,12 +24,12 @@ def main() -> int:
         work_id = sys.argv[1]
         rows = api.list_submissions(work_id)
         print(f"名单行数：{len(rows)}")
-        print(f"有 answerId 的行数：{sum(1 for r in rows if r.answer_id)}")
+        print(f"有提交（待批/已批且有 answerId）行数：{sum(1 for r in rows if r.has_submission)}")
         print(f"状态取值：{sorted({r.status for r in rows})}")
 
         downloadable = None
         for row in rows:
-            if not row.answer_id:
+            if not row.has_submission:
                 continue
             attachments = api.get_answer_attachment(work_id, row.answer_id)
             if attachments:

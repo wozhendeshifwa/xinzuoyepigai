@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import re
 from dataclasses import dataclass, field
@@ -30,8 +31,30 @@ _OBJECTID = re.compile(r'objectid="([0-9a-f]{32})"')
 _FILENAME = re.compile(r'filename="([^"]+)"')
 _ASSIGNMENT_ID = re.compile(r"[?&]id=(\d+)")
 
+# 作业列表页：每个作业是一个 <li id="work<dbId>"> 块（真实页面结构，2026-12）。
+_WORK_BLOCK_SPLIT = re.compile(r'(?=<li[^>]*\bid="work\d+")')
+_WORK_LI_ID = re.compile(r'<li[^>]*\bid="work(\d+)"')
+_WORK_TITLE = re.compile(
+    r'<h2[^>]*class="[^"]*list_li_tit[^"]*"[^>]*>(.*?)</h2>', re.S
+)
+_VIEW_WORK = re.compile(
+    r"viewWork\(\s*(['\"])(.*?)\1\s*,\s*(['\"])(.*?)\3\s*,\s*(['\"])(.*?)\5\s*\)", re.S
+)
+_LINK_TAG = re.compile(r"<a\b[^>]*>", re.I)
+_TAG_HREF = re.compile(r'href="([^"]+)"', re.I)
+_TAG_CLASS = re.compile(r'class="([^"]*)"', re.I)
+# 计数徽章：数字紧跟标签边界，标签后面紧跟闭合标签（或块结束）。
+# 不能只写 ``(\d+)\s*(submitted)``：正文里的“100 submitted items”也会被吃进来。
+#   <em class="fs28" style="margin-right:5px">18</em>Unreview
+#   <span>18 submitted</span>
+_WORK_COUNT = re.compile(
+    r">\s*(\d+)\s*(?:</[a-zA-Z0-9]+>\s*)?(unsubmitted|Unreview|submitted)\s*(?:<|$)",
+    re.I,
+)
+
 _ROW_LIST = re.compile(r"<ul([^>]*)>(.*?)</ul>", re.S)
 _UL_ID = re.compile(r'(?<![a-zA-Z])id="(\d+)"')
+_ANSWER_HREF = re.compile(r'data="([^"]*review-work[^"]*)"')
 _NAME = re.compile(r'<div[^>]*class="[^"]*py_name[^"]*"[^>]*>(.*?)</div>', re.S)
 _CELL = re.compile(r"<li[^>]*>(.*?)</li>", re.S)
 _TAG = re.compile(r"<[^>]+>")
@@ -47,6 +70,8 @@ _STATUS_WORDS = {
     "未交": "未交",
     "已交": "已交",
 }
+# 「有提交」的状态：其余（未交/空）都不算。待批与已批都有作答，已批只是批过了。
+_SUBMITTED_STATUSES = frozenset({"待批", "已批", "已交"})
 
 
 class LmsError(RuntimeError):
@@ -55,11 +80,25 @@ class LmsError(RuntimeError):
 
 @dataclass(frozen=True)
 class Assignment:
+    """课程作业列表页里的一个作业。
+
+    ``work_id`` 来自 ``viewWork(enc, workId, clazzid)`` 的第二个参数；
+    ``db_id`` 是作业数据库 id（``<li id="work<dbId>">`` 与 ``mark`` 入口的
+    ``id`` 参数），两者不是一回事，不能互相顶替。
+    """
+
     title: str
     work_id: str
-    submitted: int
-    total: int
-    review_href: str
+    submitted: int = 0
+    unreviewed: int = 0
+    unsubmitted: int = 0
+    mark_href: str = ""
+    db_id: str = ""
+
+    @property
+    def total(self) -> int:
+        """名单总人数 = 已交 + 未交。页面上两个计数分开给，这里不重复存。"""
+        return self.submitted + self.unsubmitted
 
 
 @dataclass(frozen=True)
@@ -71,6 +110,18 @@ class SubmissionRow:
     answer_id: str
     work_id: str
     submit_ip: str = ""
+    # 操作栏里进入作答页的链接。行内还有 onclick="rebackOne(...)" 的「打回」链接，
+    # 那个不是交付入口，不能混进来。
+    answer_href: str = ""
+
+    @property
+    def has_submission(self) -> bool:
+        """是否有提交：有 ``workAnswerId`` 且状态为待批/已批（``未交`` 不算）。
+
+        这只判「提交存在」；能不能判分还要看附件能不能取到、能不能读
+        （见 :func:`parse_answer_block` 与 ``Lms.get_answer_attachment``）。
+        """
+        return bool(self.answer_id) and self.status in _SUBMITTED_STATUSES
 
 
 @dataclass(frozen=True)
@@ -109,77 +160,146 @@ def parse_answer_block(html: str) -> list[Attachment]:
 def parse_assignment_list(html: str) -> list[Assignment]:
     """从课程作业列表页解析每次作业。
 
-    **未在真实页面上验证**：作业列表页的 HTML 没有落过盘，本函数按课堂页
-    可见结构（每个作业一块、含 `review-work` 链接与 Unreview/submitted/
-    unsubmitted 计数）写成。单测用的是构造的 HTML。首次真实使用前应先把
-    列表页 HTML 落盘核对，否则可能静默返回空列表。
+    真实结构（2026-12 落盘核对，夹具 ``tests/fixtures/assignment_list.html``）::
+
+        <li id="work600000006">
+          <h2 class="list_li_tit"
+              onclick="viewWork('<enc>','44444444','200000002')">第5章第2次作业</h2>
+          <p class="piyuePcon">
+            <span><em class="fs28">18</em>Unreview</span>
+            <span>18 submitted</span>
+            <span>80 unsubmitted</span>
+          </p>
+          <a class="piyueBtn" href="/mooc2-ans/work/mark?...&id=600000006...">Review</a>
+        </li>
+
+    ``workId`` 只认 ``viewWork`` 的第二个参数；``mark`` 入口的 ``id`` 是作业
+    数据库 id（``<li id="work<dbId>">`` 里那个），两者不可互换。
+
+    **不再支持旧构造结构**：真实页面里 ``review-work`` 出现 0 次，按它写的
+    旧分块逻辑对真实页面返回 0 条（静默失败）。现在 ``review-work`` 链接一律
+    忽略，旧结构返回空列表——调用方据此报错，而不是以为「没有作业」。
+
+    缺标题的块跳过；缺计数的块保留，计数记 0（作业本身是存在的）。
     """
     results: list[Assignment] = []
-    # 每个作业是一个含 Review 链接的块。
-    for chunk in re.split(r"(?=<li[^>]*class=\"[^\"]*work)", html):
-        href = re.search(r'href="([^"]*review-work[^"]*)"', chunk)
-        if not href:
+    for chunk in _WORK_BLOCK_SPLIT.split(html):
+        li_id = _WORK_LI_ID.search(chunk)
+        if not li_id:
             continue
-        # HTML 里的查询串常被转义成 &amp;，两种写法都要认。
-        wid = re.search(r"[?&](?:amp;)?workId=(\d+)", href.group(1))
-        if not wid:
+        title_m = _WORK_TITLE.search(chunk)
+        if not title_m:
             continue
-        title = re.search(r'class="[^"]*title[^"]*"[^>]*>([^<]+)<', chunk)
-        counts = re.findall(r"(\d+)\s*(Unreview|submitted|unsubmitted)", chunk)
-        submitted = next((int(n) for n, k in counts if k == "submitted"), 0)
-        total = submitted + next((int(n) for n, k in counts if k == "unsubmitted"), 0)
+        title = _clean(title_m.group(1))
+        db_id = li_id.group(1)
+
+        view = _view_work_args(chunk)
+        work_id = view[1] if view else ""
+        if not work_id:
+            # 没有 workId 就无法用 config.review_work_url / mark_list_url 取
+            # 名单与作答，这个块留着只会让调用方以为能取到。跳过而不是抛，
+            # 让其它块照常解析。
+            continue
+
+        counts = {
+            kind.lower(): int(num)
+            for num, kind in _WORK_COUNT.findall(chunk)
+        }
+        href = _mark_href(chunk)
         results.append(
             Assignment(
-                title=(title.group(1).strip() if title else ""),
-                work_id=wid.group(1),
-                submitted=submitted,
-                total=total,
-                review_href=href.group(1),
+                title=title,
+                work_id=work_id,
+                submitted=counts.get("submitted", 0),
+                unreviewed=counts.get("unreview", 0),
+                unsubmitted=counts.get("unsubmitted", 0),
+                mark_href=href,
+                db_id=db_id,
             )
         )
     return results
 
 
+def _view_work_args(chunk: str) -> tuple[str, str, str] | None:
+    """取 ``viewWork(enc, workId, clazzid)`` 的三个参数。
+
+    属性用双引号包时，内层引号可能写成 ``"``（非法但浏览器能容错）或
+    ``&quot;``。先把实体还原成普通引号再匹配，省掉为每种组合写一遍正则。
+    """
+    m = _VIEW_WORK.search(html_lib.unescape(chunk))
+    if not m:
+        return None
+    return m.group(2).strip(), m.group(4).strip(), m.group(6).strip()
+
+
+def _mark_href(chunk: str) -> str:
+    """块内 ``piyueBtn``（批阅按钮）的 href，HTML 实体已还原。"""
+    for tag in _LINK_TAG.findall(chunk):
+        classes = _TAG_CLASS.search(tag)
+        if not classes or "piyueBtn" not in classes.group(1).split():
+            continue
+        href = _TAG_HREF.search(tag)
+        if href:
+            return html_lib.unescape(href.group(1))
+    return ""
+
+
 def _clean(cell: str) -> str:
     text = _TAG.sub("", cell)
-    return re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"\s+", " ", html_lib.unescape(text)).strip()
 
 
 def parse_mark_list(html: str, work_id: str) -> list[SubmissionRow]:
     """从批阅名单页解析每行学生。
 
-    真实结构（2026-12 实测）::
+    真实结构（2026-12 实测，夹具 ``tests/fixtures/mark_list_row.html``）::
 
         <ul class="dataBody_td mark-time-row" id="<answerId>">
           <li class="dataBody_check">…</li>
           <li class="taskBody_name"><div class="py_name">姓名</div></li>
           <li>学号</li><li>提交时间</li><li>IP</li>
-          <li>状态</li><li>批阅人</li><li>批阅时间</li><li>分数</li><li>操作</li>
+          <li>状态</li><li>批阅人</li><li>批阅时间</li><li>分数</li>
+          <li><p class="caozuo">
+            <a onclick="toMarkWork(this)" data="…review-work?…workAnswerId=…">Review</a>
+            <a onclick="rebackOne(33333333);">return</a>
+          </p></li>
         </ul>
 
-    ``ul`` 的 ``id`` 就是 ``answerId``，比从操作栏的链接里抠更稳。
+    ``ul`` 的 ``id`` 就是 ``answerId``，比从操作栏的链接里抠更稳。操作栏另有
+    ``rebackOne()`` 的「打回」链接，指向 ``javascript:;``；这里只认 ``data`` 里带
+    ``review-work`` 的那条，不会把打回误当成交付入口。
+
+    行缺学号时跳过（拿不到人，留着也没用）；缺 ``answerId`` 的行仍返回，
+    ``answer_id`` 为空，:attr:`SubmissionRow.has_submission` 因而为假。
     """
     rows: list[SubmissionRow] = []
     for attrs, block in _ROW_LIST.findall(html):
         if "mark-time-row" not in attrs:
             continue
-        id_m = _UL_ID.search(attrs)
-        if not id_m:
-            continue
-        answer_id = id_m.group(1)
-        name_m = _NAME.search(block)
         cells = [_clean(c) for c in _CELL.findall(block)]
-        # 第一格是勾选框，去掉空值后依次是姓名/学号/时间/IP/状态。
         non_empty = [c for c in cells if c]
         student_no = next(
             (c for c in non_empty if re.fullmatch(r"\d{6,}", c)), ""
         )
         if not student_no:
             continue
+
+        id_m = _UL_ID.search(attrs)
+        answer_href = ""
+        href_m = _ANSWER_HREF.search(block)
+        if href_m:
+            answer_href = html_lib.unescape(href_m.group(1))
+        answer_id = id_m.group(1) if id_m else ""
+        if not answer_id and answer_href:
+            ans_m = _ANSWER_ID.search(answer_href)
+            answer_id = ans_m.group(1) if ans_m else ""
+
+        name_m = _NAME.search(block)
         name = _clean(name_m.group(1)) if name_m else ""
         if not name:
             idx = non_empty.index(student_no)
             name = non_empty[idx - 1] if idx > 0 else ""
+
         submit_time = ""
         ip = ""
         idx = non_empty.index(student_no)
@@ -203,6 +323,7 @@ def parse_mark_list(html: str, work_id: str) -> list[SubmissionRow]:
                 answer_id=answer_id,
                 work_id=work_id,
                 submit_ip=ip,
+                answer_href=answer_href,
             )
         )
     return rows
@@ -262,9 +383,13 @@ class Lms:
             raise LmsError("会话已失效：页面被重定向到学习通登录页，请重新登录教师账号。")
         return html
 
-    def list_assignments(self, course_url: str) -> list[Assignment]:
-        """从课程作业列表页取作业。``course_url`` 需带课程页的完整参数。"""
-        return parse_assignment_list(self._page_html(course_url))
+    def list_assignments(self) -> list[Assignment]:
+        """从课程作业列表页取作业。
+
+        地址由 :attr:`Config.work_list_url` 按 courseid/clazzid/cpi 拼装，
+        调用方不用再记 URL 参数。空列表通常意味着页面结构变了，别当成「没作业」。
+        """
+        return parse_assignment_list(self._page_html(self.config.work_list_url))
 
     def list_submissions(self, work_id: str, size: int = 200) -> list[SubmissionRow]:
         url = self.config.mark_list_url.format(work_id=work_id, size=size)
