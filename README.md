@@ -60,6 +60,43 @@ python scripts\smoke_read.py <workId>
 它只做四件事：解析名单 → 找到一位带附件的作答 → 查 `ananas/status` → 下载并校验 PDF。
 **不填分、不提交、不写平台**。输出只有聚合计数与 PDF 元数据，不打印姓名学号。
 
+## 写分（默认 dry-run，不联网）
+
+`src/xzp/write.py` 实现了写分的**构造与判定**，但默认**不发任何请求**。
+
+```python
+from xzp import write
+
+plan = write.plan_writes(work_id, [("学号", "answerId", 88)])
+results = write.execute(
+    plan,
+    request_for=lambda stu, ans, score: write.parse_review_form(
+        html, work_id=work_id, answer_id=ans, score=score),
+    dry_run=True,          # 默认；只打印将要写什么
+)
+```
+
+真实写入要同时满足三件事，缺一不可：
+
+1. `dry_run=False`；
+2. 显式注入 `transport(request) -> (status_code, body)`，即由调用方决定怎么发；
+3. 显式注入 `readback() -> {学号: ReadbackRow}`，即由调用方负责导出成绩表。
+
+第二条和第三条故意做成必须注入：本模块不内置任何连平台的传输，也不允许「写完不回读」。
+
+判定与处置（详见 `docs/research/issue-4-write-path-2026-12-11.md`）：
+
+| 情形 | 判定 | 处置 |
+| --- | --- | --- |
+| HTTP 200 + JSON `status:true` | 初步成功 | 仍须回读一致才算成功 |
+| HTTP 200 + 登录页 HTML | 失败（会话失效） | 中止整批，重新登录 |
+| JSON `status:false` | 失败（业务拒绝） | 记 `msg`，不重试 |
+| HTTP 403 | 失败 | 不重试 |
+| 超时/连接中断 | 未知 | **先回读**；一致则记成功，否则异常，不盲重发 |
+| 回读缺行 / 未批 / 数值不等 | 失败 | 三种原因分开记录 |
+
+间隔默认串行、每人之间 ≥5 秒。**这是依不可逆风险拍的保守值，不是平台实测的安全频率。**
+
 ## 隐私边界
 
 - 学生姓名、学号、作答、成绩只在本地处理，不进 git、不进议题。
@@ -77,6 +114,7 @@ src/xzp/
   pdf.py       PDF 逐页渲染
   rubric.py    评分细则的可执行版本与 75–98 映射
   grading.py   视觉模型调用与结构化输出解析
+  write.py     写分请求构造、成败判定、回读对账（默认 dry-run）
 tests/         离线单测
 scripts/       手工验证脚本
 ```

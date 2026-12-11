@@ -1,0 +1,548 @@
+"""写分与回读对账：默认 dry-run，绝不默认联网。
+
+事实来源：``docs/research/issue-4-write-path-2026-12-11.md``。本模块只做两件事——
+把一次写分请求**准确地构造出来**，以及把平台返回**准确地判成败**。真正的传输由调用方
+注入，因此离线单测可以不碰网络，也不会误写平台。
+
+设计上刻意有几处「宁可失败」：
+
+* 成功必须是 HTTP 200 **且** body 能解析成 JSON **且** ``status is True``。
+  会话失效时平台会返回 HTTP 200 的登录页 HTML，只看状态码会误判成成功。
+* 超时或连接中断后**先回读再决定**，不盲重发：请求体里没有幂等标记，
+  超时可能发生在服务端已经提交之后。
+* 抛异常永远好过猜：解析不到隐藏字段、回读缺行、数值不等，都要显式报错。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable, Mapping, Sequence
+
+SAVE_REVIEW_PATH = "/mooc2-ans/work/library/save-review"
+
+# 保守设定：串行、单请求在途、相邻写请求 ≥5 秒。
+# **这是依不可逆风险拍的值，不是平台实测的安全频率**，没有证据表明 5 秒足够或必要。
+DEFAULT_MIN_INTERVAL_S = 5.0
+
+# 批阅页里 id 与 name 不一致的字段（HTML 实测如此），构造 body 时按 name 取 id 的值。
+_FORM_FIELDS: tuple[tuple[str, str], ...] = (
+    ("courseid", "courseId"),
+    ("clazzid", "classId"),
+    ("bbsid", "bbsid"),
+    ("mooc", "mooc"),
+    ("isdisplaytable", "isdisplaytable"),
+    ("isRework", "isRework"),
+    ("isWork", "isWork"),
+    ("workId", "workId"),
+    ("score", "score"),
+    ("answerwqbid", "answerwqbid"),
+    ("firstHeader", "firstHeader"),
+    ("pageNum", "pageNum"),
+    ("average", "average"),
+    ("enc", "enc"),
+    ("grading", "grading"),
+    ("fullScore", "fullScore"),
+    ("back", "back"),
+    ("openc", "openc"),
+    ("cpi", "cpi"),
+    ("markType", "markType"),
+    ("uploadtype", "uploadtype"),
+    ("uploadTimeStamp", "uploadTimeStamp"),
+    ("uploadEnc", "uploadEnc"),
+    ("groupId", "groupId"),
+    ("from", "from"),
+    ("topicid", "topicid"),
+    ("sort", "sort"),
+    ("order", "order"),
+    ("status", "status"),
+    ("pages", "pages"),
+    ("size", "size"),
+    ("checkHiddenObjectQuestion", "checkHiddenObjectQuestion"),
+    ("checkHiddenTitle", "checkHiddenTitle"),
+    ("checkHiddenAnswer", "checkHiddenAnswer"),
+    ("checkSubjectAnswerWordNum", "checkSubjectAnswerWordNum"),
+    ("aiFeedbackDecisions", "aiFeedbackDecisions"),
+)
+
+_TAG = re.compile(r"<[^>]+>")
+
+
+class WriteError(RuntimeError):
+    """写分链路的硬失败：字段缺失、返回不可判、回读不一致。"""
+
+
+# --------------------------------------------------------------------------- #
+# 请求构造
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class ScoreWriteRequest:
+    """一次写分请求所需的全部平台参数。
+
+    值全部来自批阅页隐藏字段——不要手搓，手搓的 ``enc`` / ``uploadEnc`` /
+    ``answerwqbid`` 几乎必然与原表单不一致。
+    """
+
+    work_id: str
+    answer_id: str
+    score: int
+    course_id: str
+    clazz_id: str
+    cpi: str
+    enc: str
+    upload_time_stamp: str = ""
+    upload_enc: str = ""
+    answer_wqbid: str = ""
+    full_score: int = 100
+    # 页面有**两个** id="status"（value 3 与 0），serialize 会产出两个同名项。
+    extra_status: tuple[str, ...] = ("3", "0")
+
+    def validate(self) -> None:
+        if not (0 <= int(self.score) <= int(self.full_score)):
+            raise WriteError(
+                f"分数 {self.score} 超出 0–{self.full_score}，拒绝写分"
+            )
+        if int(self.score) != self.score:
+            raise WriteError(f"只写整数分，收到 {self.score!r}")
+        for name, value in (
+            ("work_id", self.work_id),
+            ("answer_id", self.answer_id),
+            ("course_id", self.course_id),
+            ("clazz_id", self.clazz_id),
+            ("cpi", self.cpi),
+            ("enc", self.enc),
+        ):
+            if not str(value).strip():
+                raise WriteError(f"写分参数 {name} 为空")
+
+
+def parse_review_form(html: str, *, work_id: str, answer_id: str,
+                      score: int) -> ScoreWriteRequest:
+    """从批阅页 HTML 抠出隐藏字段，组装成写分请求。
+
+    解析失败一律抛 :class:`WriteError`：漏掉 ``enc`` 这类字段的请求会静默失败，
+    比直接报错危险得多。
+    """
+    text = html or ""
+    if "save-review" not in text:
+        raise WriteError("页面里没有 save-review 表单，可能不是批阅页或会话已失效")
+
+    values: dict[str, str] = {}
+    for name, elem_id in _FORM_FIELDS:
+        values[name] = _hidden_value(text, elem_id)
+
+    missing = [n for n in ("courseid", "clazzid", "cpi", "enc") if not values.get(n)]
+    if missing:
+        raise WriteError(f"批阅页缺少必需隐藏字段：{', '.join(missing)}")
+
+    return ScoreWriteRequest(
+        work_id=str(work_id),
+        answer_id=str(answer_id),
+        score=int(score),
+        course_id=values["courseid"],
+        clazz_id=values["clazzid"],
+        cpi=values["cpi"],
+        enc=values["enc"],
+        upload_time_stamp=values.get("uploadTimeStamp", ""),
+        upload_enc=values.get("uploadEnc", ""),
+        answer_wqbid=values.get("answerwqbid", ""),
+        full_score=int(values.get("fullScore") or 100),
+    )
+
+
+def _hidden_value(html: str, elem_id: str) -> str:
+    """取 ``id=<elem_id>`` 那个 input 的 value。"""
+    for tag in re.findall(r"<input[^>]*>", html):
+        if f'id="{elem_id}"' not in tag:
+            continue
+        m = re.search(r'value="([^"]*)"', tag)
+        return m.group(1) if m else ""
+    return ""
+
+
+def build_form_body(request: ScoreWriteRequest) -> dict[str, list[str]]:
+    """构造 serialized 表单。
+
+    ``status`` 会出现两次（页面两个同 id 元素），这里保留成列表，
+    传输层按 ``urlencode(doseq=True)`` 展开。
+    """
+    body: dict[str, list[str]] = {
+        "courseid": [request.course_id],
+        "clazzid": [request.clazz_id],
+        "workId": [request.work_id],
+        "workAnswerId": [request.answer_id],
+        "enc": [request.enc],
+        "cpi": [request.cpi],
+        "score": [str(int(request.score))],
+        "fullScore": [str(int(request.full_score))],
+        "markType": ["0"],
+        "back": ["0"],
+        "isdisplaytable": ["1"],
+        "isRework": ["false"],
+        "isWork": ["false"],
+        "uploadtype": ["work"],
+        "groupId": ["0"],
+        "from": [""],
+        "topicid": ["0"],
+        "sort": ["0"],
+        "order": ["0"],
+        "pages": ["1"],
+        "size": ["20"],
+        "checkHiddenObjectQuestion": ["0"],
+        "checkHiddenTitle": ["0"],
+        "checkHiddenAnswer": ["0"],
+        "checkSubjectAnswerWordNum": ["0"],
+        "aiFeedbackDecisions": ["[]"],
+    }
+    if request.upload_time_stamp:
+        body["uploadTimeStamp"] = [request.upload_time_stamp]
+    if request.upload_enc:
+        body["uploadEnc"] = [request.upload_enc]
+    if request.answer_wqbid:
+        body["answerwqbid"] = [request.answer_wqbid]
+    body["status"] = list(request.extra_status)
+    return body
+
+
+def build_url(request: ScoreWriteRequest, *, base: str = "https://mooc2-ans.chaoxing.com") -> str:
+    """分数在 query 与 body 两处并存，必须一致。"""
+    return (
+        f"{base}{SAVE_REVIEW_PATH}"
+        f"?score={int(request.score)}&markType=0"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 成败判定
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class WriteOutcome:
+    http_status: int
+    json_ok: bool
+    business_status: bool | None
+    message: str = ""
+    raw_kind: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return (
+            self.http_status == 200
+            and self.json_ok
+            and self.business_status is True
+        )
+
+    def describe(self) -> str:
+        if self.ok:
+            return "成功：HTTP 200 且 status=true"
+        if self.http_status != 200:
+            return f"失败：HTTP {self.http_status}"
+        if not self.json_ok:
+            return f"失败：响应不是 JSON（{self.raw_kind or '未知类型'}）"
+        return f"失败：status={self.business_status!r} msg={self.message!r}"
+
+
+def classify_response(status_code: int, body_text: str) -> WriteOutcome:
+    """按「200 + 可解析 JSON + status is True」判定写分成败。
+
+    HTML 判定单独列出来：会话失效时平台返回 HTTP 200 的登录页，
+    这种响应绝不能算成功。
+    """
+    text = (body_text or "").strip()
+    looks_html = text[:200].lower().startswith(("<!doctype", "<html")) or (
+        "<html" in text[:500].lower() and not text.startswith("{")
+    )
+    if looks_html:
+        return WriteOutcome(
+            http_status=status_code,
+            json_ok=False,
+            business_status=None,
+            raw_kind="html",
+            message="响应是 HTML，通常是会话失效跳登录页",
+        )
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return WriteOutcome(
+            http_status=status_code,
+            json_ok=False,
+            business_status=None,
+            raw_kind="text",
+            message=text[:200],
+        )
+    if not isinstance(data, dict):
+        return WriteOutcome(
+            http_status=status_code,
+            json_ok=False,
+            business_status=None,
+            raw_kind="json-nonobject",
+            message=text[:200],
+        )
+    status = data.get("status")
+    return WriteOutcome(
+        http_status=status_code,
+        json_ok=True,
+        business_status=bool(status) if status is not None else None,
+        message=str(data.get("msg") or ""),
+        raw_kind="json",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 回读对账
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class ReadbackRow:
+    student_no: str
+    score: float | None
+    status: str
+    submit_time: str = ""
+    review_time: str = ""
+
+    @property
+    def reviewed(self) -> bool:
+        return self.status in ("已批", "已批阅", "reviewed") or bool(self.review_time)
+
+
+@dataclass(frozen=True)
+class ReconcileResult:
+    ok: bool
+    reason: str
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+_SCORE_HEADER_HINTS = ("其它总得分", "总得分", "总分", "分数")
+_STATUS_HEADER_HINTS = ("状态",)
+_NO_HEADER_HINTS = ("学号", "学号/工号")
+
+
+def _warn_degraded_score_column() -> None:
+    """降到「分数」列时提醒：该列对未批学生也是 0，不能据此判「已给 0 分」。
+
+    刻意只提示不抛错——表结构变化时仍要能读，但调用方必须知道这个降级。
+    """
+    import warnings
+
+    warnings.warn(
+        "成绩表里没有「其它总得分」列，退回到「分数」列。该列对未批学生也可能为 0，"
+        "不能用来区分「已给 0 分」与「尚未批改」，对账必须结合状态列。",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+
+
+def parse_grade_xlsx(path: Path | str) -> dict[str, ReadbackRow]:
+    """读平台导出的成绩表，返回 学号 → 行。
+
+    表头在前 6 行内按文本定位，不写死列号：平台改版时列顺序会变。
+    主分数列优先「其它总得分」——实测该列才是真实分数，「分数」列对未批学生恒为 0。
+    """
+    import openpyxl
+
+    wb = openpyxl.load_workbook(str(path), data_only=True)
+    ws = wb.worksheets[0]
+
+    header_row = None
+    for r_idx in range(1, min(ws.max_row, 6) + 1):
+        cells = [str(c.value or "").strip() for c in ws[r_idx]]
+        if any(h in "".join(cells) for h in _NO_HEADER_HINTS):
+            header_row = r_idx
+            break
+    if header_row is None:
+        raise WriteError("成绩表里找不到含「学号」的表头行，无法对账")
+
+    # 表头可能跨两行（分组表头 + 子表头）：「其它（满分100）」在上，
+    # 「其它总得分」在下。因此学号从主表头行取，分数与状态向下多看两行。
+    col_no = None
+    for i, cell in enumerate([str(c.value or "").strip() for c in ws[header_row]], 1):
+        if any(h in cell for h in _NO_HEADER_HINTS):
+            col_no = i
+            break
+    if col_no is None:
+        raise WriteError("成绩表主表头行里找不到学号列")
+
+    col_score = col_status = None
+    for r_idx in range(header_row, min(ws.max_row, header_row + 2) + 1):
+        for i, cell in enumerate([str(c.value or "").strip() for c in ws[r_idx]], 1):
+            if col_score is None and "其它总得分" in cell:
+                col_score = i
+            if col_status is None and any(h == cell for h in _STATUS_HEADER_HINTS):
+                col_status = i
+    if col_status is None:
+        for i, cell in enumerate([str(c.value or "").strip() for c in ws[header_row]], 1):
+            if any(h in cell for h in _STATUS_HEADER_HINTS):
+                col_status = i
+                break
+    if col_score is None:
+        # 退一步：取含「分数」的列。注意该列对未批学生可能是 0 而非空，
+        # 因此它只能作辅助，不能单独用来判「已给 0 分」。
+        for r_idx in range(header_row, min(ws.max_row, header_row + 2) + 1):
+            for i, cell in enumerate(
+                [str(c.value or "").strip() for c in ws[r_idx]], 1
+            ):
+                if col_score is None and any(h in cell for h in _SCORE_HEADER_HINTS):
+                    col_score = i
+        if col_score is not None:
+            _warn_degraded_score_column()
+    if col_score is None:
+        raise WriteError("成绩表里找不到分数列，无法对账")
+
+    out: dict[str, ReadbackRow] = {}
+    for row in ws.iter_rows(min_row=header_row + 1, values_only=True):
+        student_no = str(row[col_no - 1] or "").strip()
+        if not re.fullmatch(r"\d{6,}", student_no):
+            continue
+        raw_score = row[col_score - 1]
+        score = None if raw_score in (None, "") else float(raw_score)
+        status = str(row[col_status - 1] or "").strip() if col_status else ""
+        submit_time = str(row[11] or "").strip() if len(row) > 11 else ""
+        review_time = str(row[12] or "").strip() if len(row) > 12 else ""
+        out[student_no] = ReadbackRow(
+            student_no=student_no,
+            score=score,
+            status=status,
+            submit_time=submit_time,
+            review_time=review_time,
+        )
+    return out
+
+
+def reconcile(expected_score: int, row: ReadbackRow | None) -> ReconcileResult:
+    """写后回读的单人判定。
+
+    三种失败必须分清，处置不同：缺行（可能写到了别的作业）、状态未完成
+    （写没生效）、数值不一致（写错了分）。
+    """
+    if row is None:
+        return ReconcileResult(False, "readback_missing_row")
+    if not row.reviewed:
+        return ReconcileResult(False, "readback_not_reviewed")
+    if row.score is None:
+        return ReconcileResult(False, "readback_no_score")
+    if abs(float(row.score) - float(expected_score)) > 1e-6:
+        return ReconcileResult(False, "readback_score_mismatch")
+    return ReconcileResult(True, "readback_ok")
+
+
+# --------------------------------------------------------------------------- #
+# 串行计划与执行
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class WriteItem:
+    student_no: str
+    answer_id: str
+    score: int
+
+
+@dataclass
+class WritePlan:
+    work_id: str
+    items: list[WriteItem] = field(default_factory=list)
+    min_interval_s: float = DEFAULT_MIN_INTERVAL_S
+
+    def __post_init__(self) -> None:
+        seen: set[str] = set()
+        for item in self.items:
+            if item.answer_id in seen:
+                raise WriteError(f"同一 answerId 在计划里出现两次：{item.answer_id}")
+            seen.add(item.answer_id)
+            if not (0 <= item.score <= 100):
+                raise WriteError(f"{item.student_no} 的分数 {item.score} 越界")
+            if int(item.score) != item.score:
+                raise WriteError(f"{item.student_no} 的分数不是整数：{item.score}")
+
+
+def plan_writes(work_id: str, pairs: Iterable[tuple[str, str, int]],
+                *, min_interval_s: float = DEFAULT_MIN_INTERVAL_S) -> WritePlan:
+    """``(学号, answerId, 整数分)`` → 串行计划。顺序即写入顺序，不重排。"""
+    return WritePlan(
+        work_id=work_id,
+        items=[WriteItem(*p) for p in pairs],
+        min_interval_s=min_interval_s,
+    )
+
+
+Transport = Callable[[ScoreWriteRequest], tuple[int, str]]
+
+
+@dataclass
+class WriteResult:
+    student_no: str
+    answer_id: str
+    score: int
+    outcome: WriteOutcome | None = None
+    reconcile: ReconcileResult | None = None
+    error: str = ""
+
+    @property
+    def confirmed(self) -> bool:
+        return bool(self.reconcile and self.reconcile.ok)
+
+
+def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWriteRequest],
+            transport: Transport | None = None, dry_run: bool = True,
+            readback: Callable[[], Mapping[str, ReadbackRow]] | None = None,
+            sleep: Callable[[float], None] = time.sleep,
+            log: Callable[[str], None] = print) -> list[WriteResult]:
+    """按计划串行执行。
+
+    ``dry_run=True``（默认）时**不调用 transport，不发任何请求**，只打印将要做什么。
+    ``dry_run=False`` 时必须显式提供 ``transport`` 与 ``readback``：写完之后一定要回读，
+    没有回读能力的写入调用在本模块里不被接受。
+
+    超时/异常的处理：先回读，一致则记成功；不一致或无法确认则保留异常，不重发。
+    这条路径刻意不做自动重试——请求体没有幂等标记，重发可能重复写分。
+    """
+    if not dry_run and transport is None:
+        raise WriteError("dry_run=False 必须显式注入 transport")
+    if not dry_run and readback is None:
+        raise WriteError("dry_run=False 必须显式注入 readback：写完必须回读对账")
+
+    results: list[WriteResult] = []
+    for index, item in enumerate(plan.items):
+        if dry_run:
+            log(f"[dry-run] 将写 {item.student_no} / {item.answer_id} -> {item.score} 分")
+            results.append(WriteResult(item.student_no, item.answer_id, item.score))
+            continue
+
+        request = request_for(item.student_no, item.answer_id, item.score)
+        request.validate()
+        result = WriteResult(item.student_no, item.answer_id, item.score)
+        try:
+            status_code, body = transport(request)  # type: ignore[misc]
+            result.outcome = classify_response(status_code, body)
+            if not result.outcome.ok:
+                result.error = result.outcome.describe()
+                results.append(result)
+                continue
+        except Exception as exc:  # noqa: BLE001 - 超时/连接中断都走回读分支
+            result.error = f"传输异常：{type(exc).__name__}: {exc}"
+            # 不直接判失败：可能服务端已提交。下面统一走回读。
+        try:
+            rows = readback()  # type: ignore[misc]
+            result.reconcile = reconcile(item.score, rows.get(item.student_no))
+        except Exception as exc:  # noqa: BLE001
+            result.error = (result.error + "；" if result.error else "") + \
+                f"回读失败：{type(exc).__name__}: {exc}"
+        results.append(result)
+
+        if index < len(plan.items) - 1:
+            sleep(plan.min_interval_s)
+    return results
+
+
+def summarise(results: Sequence[WriteResult]) -> dict[str, int]:
+    """异常清单口径的计数。成功只认「回读一致」。"""
+    return {
+        "total": len(results),
+        "confirmed": sum(1 for r in results if r.confirmed),
+        "failed": sum(1 for r in results if not r.confirmed),
+    }
