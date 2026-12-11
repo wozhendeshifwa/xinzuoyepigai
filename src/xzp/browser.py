@@ -1,0 +1,214 @@
+"""``bsk`` 浏览器扩展 CLI 的薄封装。
+
+不自己启动 daemon：本机 Job Object 不允许脱离父进程，daemon 必须由外部以
+``bsk daemon start --foreground`` 常驻。检测不到时给出可执行的报错，而不是静默重试。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+BSK = os.environ.get("BSK_EXE", "bsk")
+
+
+class BskError(RuntimeError):
+    """``bsk`` 返回了错误对象或非零退出。"""
+
+    def __init__(self, message: str, *, code: str | None = None, hint: str | None = None):
+        super().__init__(message)
+        self.code = code
+        self.hint = hint
+
+
+@dataclass
+class Session:
+    session_id: str
+    browser_instance_id: str | None = None
+    # 最近一次 cooperate sync 返回的控制上下文。多个动作都要求它是最新的，
+    # 因此每做完一次 sync 就记下来，动作前再刷新一次。
+    context: str | None = None
+
+
+def _run(args: list[str], *, timeout: int = 120) -> str:
+    env = dict(os.environ, BSK_AUTO_START="0")
+    proc = subprocess.run(
+        [BSK, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
+    )
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        # bsk 会把错误对象打到 stdout；优先用它，比 stderr 更结构化。
+        payload = _maybe_json(out) or _maybe_json(err)
+        if isinstance(payload, dict):
+            raise BskError(
+                payload.get("message") or payload.get("hint") or f"bsk {args[0]} 失败",
+                code=payload.get("code"),
+                hint=payload.get("hint"),
+            )
+        raise BskError(f"bsk {' '.join(args)} 退出码 {proc.returncode}: {err or out}")
+    return out
+
+
+def _maybe_json(text: str) -> Any:
+    text = (text or "").strip()
+    if not text.startswith(("{", "[")):
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def daemon_status() -> dict[str, Any]:
+    return json.loads(_run(["status", "--json"]))
+
+
+def ensure_daemon() -> dict[str, Any]:
+    try:
+        return daemon_status()
+    except BskError as exc:
+        raise BskError(
+            "bsk daemon 不可用。请另开一个常驻终端运行 "
+            "`bsk daemon start --foreground`，然后重试。",
+            code=exc.code,
+            hint=exc.hint,
+        ) from exc
+
+
+def session_start(agent_name: str = "xzp", project: str = "xinzuoyepigai",
+                  browser_instance: str | None = None) -> Session:
+    args = ["session", "start", "--agent-name", agent_name, "--project", project, "--json"]
+    if browser_instance:
+        args += ["--browser", browser_instance]
+    data = json.loads(_run(args))
+    return Session(
+        session_id=data["session_id"],
+        browser_instance_id=data.get("browser_instance_id"),
+    )
+
+
+def session_stop(session_id: str) -> None:
+    _run(["session", "stop", session_id, "--json"])
+
+
+def open_tab(session: Session, url: str) -> int:
+    """在会话窗口里直接开一个新标签页并载入 ``url``。
+
+    比 ``navigate`` 可靠：学习通页头有轮播，严格观测量几乎立刻失效，
+    而 ``tab create --url`` 不受观测校验约束。
+    """
+    out = _run(["tab", "create", "--url", url, "--session", session.session_id,
+                "--json"], timeout=120)
+    return int(json.loads(out)["tab_id"])
+
+
+def close_tab(session: Session, tab_id: int) -> None:
+    try:
+        _run(["tab", "close", str(tab_id), "--session", session.session_id, "--json"])
+    except BskError:
+        pass
+
+
+def sync(session: Session, *, max_tokens: int = 4000) -> dict[str, Any]:
+    data = json.loads(_run(["sync", "--session", session.session_id, "--json",
+                            "--max-tokens", str(max_tokens)]))
+    if data.get("ctx"):
+        session.context = data["ctx"]
+    return data
+
+
+def observation_id(session: Session) -> str:
+    """取一次 ``sync`` 的顶层 observation_id，供后续一次性动作使用。"""
+    data = sync(session, max_tokens=600)
+    return data["observation_id"]
+
+
+def evaluate(session: Session, expression: str, *, timeout: int = 120) -> Any:
+    """在页面上下文执行 JS。
+
+    先 ``sync`` 拿最新的控制上下文（动作要求它是最新的），再用 ``--unverified``
+    跳过页面比对：学习通页头有轮播，严格观测量几乎立刻失效。脚本自己会检查
+    前置条件并在不满足时抛错。
+    """
+    data = sync(session, max_tokens=200)
+    out = _run(
+        ["evaluate", expression, "--session", session.session_id,
+         "--context", data["ctx"],
+         "--unverified", "--json", "--timeout", f"{timeout}s"],
+        timeout=timeout + 30,
+    )
+    result = json.loads(out)
+    if not result.get("ok"):
+        raise BskError(f"页面内脚本执行失败：{result.get('error')}")
+    return result.get("value")
+
+
+def current_url(session: Session) -> str:
+    return sync(session, max_tokens=200).get("url") or ""
+
+
+def navigate(session: Session, url: str, *, timeout: int = 60) -> str:
+    obs = observation_id(session)
+    out = _run(["navigate", url, "--session", session.session_id,
+                "--observation", obs, "--json"], timeout=timeout)
+    return json.loads(out).get("final_url") or url
+
+
+def get_html_tab(session: Session, tab_id: int, out_path: Path) -> Path:
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _run(["get-html", "--session", session.session_id, "--tab-id", str(tab_id),
+          "--out", str(out_path), "--json"], timeout=180)
+    if not out_path.exists():
+        raise BskError(f"bsk get-html 未写出文件：{out_path}")
+    return out_path
+
+
+def read_page_html(session: Session, url: str, *, timeout: float = 30.0,
+                   poll: float = 0.8) -> str:
+    """载入 ``url`` 并返回渲染后的 HTML。
+
+    走「新建标签页 → 落 HTML → 关标签页」，而不是页面内 ``fetch``：
+    学习通各子域（``mooc1`` / ``mooc2-ans``）之间是跨域，页面内 fetch 会被
+    CORS 拦成 ``TypeError: Failed to fetch``。
+    """
+    import tempfile
+    import time
+
+    tab_id = open_tab(session, url)
+    try:
+        deadline = time.monotonic() + timeout
+        last_len = -1
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "page.html"
+            while time.monotonic() < deadline:
+                try:
+                    get_html_tab(session, tab_id, path)
+                except BskError:
+                    time.sleep(poll)
+                    continue
+                html = path.read_text(encoding="utf-8", errors="replace")
+                # 必须等文档闭合：落盘常常只抓到 <head>，长度会先涨后停。
+                if "</html>" in html.lower() and len(html) > 4000:
+                    return html
+                # 长度连续两轮不变但文档仍不闭合 -> 页面被截断，报错而不是返回半页。
+                if len(html) == last_len and len(html) > 4000:
+                    raise BskError(
+                        f"页面未闭合但内容不再增长（{len(html)} 字节）：{url[:100]}"
+                    )
+                last_len = len(html)
+                time.sleep(poll)
+        raise BskError(f"页面在 {timeout:.0f}s 内未渲染完成：{url[:100]}")
+    finally:
+        close_tab(session, tab_id)
