@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import sys
 import unittest
 from pathlib import Path
@@ -268,6 +269,66 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(len(slept), 1)
         self.assertEqual(slept[0], 5.0)
 
+    def test_circuit_breaker_stops_after_three_consecutive_failures(self):
+        # ADR-0002：连续 3 份失败即中止整批，不再往平台写后面的。
+        plan = write.plan_writes(
+            "44444444",
+            [("00000001", "11111111", 88), ("00000002", "22222222", 89),
+             ("00000003", "33333333", 90), ("00000004", "44444444", 91)],
+            min_interval_s=0,
+        )
+        sent: list = []
+
+        def transport(req):
+            sent.append(req.answer_id)
+            return 403, "forbidden"
+
+        def request_for(no, ans, score):
+            req = _request(score)
+            return dataclasses.replace(req, answer_id=ans)
+
+        results = write.execute(
+            plan,
+            request_for=request_for,
+            transport=transport, dry_run=False, readback=lambda: {},
+            sleep=lambda _: None, log=lambda _: None,
+        )
+        self.assertEqual(len(results), 3)   # 第 4 份没发
+        self.assertEqual(sent, ["11111111", "22222222", "33333333"])
+        self.assertTrue(all(not r.confirmed for r in results))
+
+    def test_success_resets_consecutive_failure_counter(self):
+        plan = write.plan_writes(
+            "44444444",
+            [("00000001", "11111111", 88), ("00000002", "22222222", 89),
+             ("00000003", "33333333", 90), ("00000004", "44444444", 91)],
+            min_interval_s=0,
+        )
+        outcomes = [(403, "forbidden"),
+                    (200, '{"status":true}'),
+                    (403, "forbidden"),
+                    (403, "forbidden")]
+        sent: list = []
+
+        def transport(req):
+            sent.append(req.answer_id)
+            return outcomes[len(sent) - 1]
+
+        def request_for(no, ans, score):
+            return dataclasses.replace(_request(score), answer_id=ans)
+
+        rows = {"00000002": write.ReadbackRow("00000002", 89.0, "已批",
+                                              review_time="2026-12-11 20:00")}
+        results = write.execute(
+            plan, request_for=request_for,
+            transport=transport, dry_run=False, readback=lambda: rows,
+            sleep=lambda _: None, log=lambda _: None,
+        )
+        # 失败 → 成功（计数清零）→ 失败 → 失败：第 4 份仍会发，不触发熔断。
+        self.assertEqual(len(sent), 4)
+        self.assertTrue(results[1].confirmed)
+        self.assertTrue(all(not r.confirmed for i, r in enumerate(results) if i != 1))
+
     def test_plan_rejects_duplicate_answer_id(self):
         with self.assertRaises(write.WriteError):
             write.plan_writes("1", [("00000001", "33333333", 80),
@@ -329,6 +390,31 @@ class GradeXlsxTests(unittest.TestCase):
         self.assertIsNone(rows["00000001"].score)
         self.assertEqual(rows["00000002"].score, 0.0)
         self.assertEqual(rows["00000003"].score, 88.0)
+
+    def test_columns_are_located_by_header_not_position(self):
+        """乱序列仍应读对提交/批阅时间——硬编码 row[11]/row[12] 会静默错位。"""
+        import tempfile
+
+        import openpyxl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["作业名称：乱序表"])
+            # 故意把提交/批阅时间挪到末尾，且中间插一列假数据。
+            headers = ["学号/工号", "学生姓名", "分数", "状态", "获取时间",
+                       "其它总得分", "批阅时间", "trailing", "提交时间"]
+            ws.append(headers)
+            ws.append([""] * 9)
+            ws.append(["00000001", "甲", 0.0, "已批", "", 88.0,
+                       "2026-12-11 20:05", "noise", "12-07 14:53"])
+            path = Path(tmp) / "shuffled.xlsx"
+            wb.save(path)
+            rows = write.parse_grade_xlsx(path)
+        row = rows["00000001"]
+        self.assertEqual(row.score, 88.0)
+        self.assertEqual(row.submit_time, "12-07 14:53")
+        self.assertEqual(row.review_time, "2026-12-11 20:05")
 
     def test_status_and_reviewed(self):
         import tempfile

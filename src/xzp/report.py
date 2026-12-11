@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -63,18 +64,27 @@ class GradedItem:
 class ExceptionEntry:
     answer_id: str
     work_id: str
-    stage: str          # ingest | render | grade | reconcile
+    stage: str          # ingest | render | grade | write | readback
     reason: str
     detail: str = ""
+    # ADR-0003：清单要给人用在平台上定位与判断，字段必须齐全。
+    student_no: str = ""       # 只进本地清单，不进 git/议题
+    version: str = ""          # 提交版本，变了就重做，handled 也不豁免
+    attempts: int = 0          # 本轮试了几次
+    handled: bool = False      # 人就地改 JSON 标记
 
     def to_dict(self) -> dict:
         return {
             "answer_id": self.answer_id,
             "work_id": self.work_id,
+            "student_no": self.student_no,
             "stage": self.stage,
             "reason": self.reason,
             "guide": REASON_GUIDE.get(self.reason, "未分类异常，人工判断。"),
             "detail": self.detail,
+            "version": self.version,
+            "attempts": self.attempts,
+            "handled": self.handled,
         }
 
 
@@ -206,3 +216,54 @@ def write_report(out_path: Path | str, markdown: str,
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
     return out_path
+
+
+def write_exception_list(work_dir: Path | str, work_id: str,
+                         exceptions: Iterable[ExceptionEntry],
+                         *, aborted: str = "", now: datetime | None = None
+                         ) -> tuple[Path, Path]:
+    """按 ADR-0003 落一份带时间戳的异常清单（Markdown + JSON）。
+
+    路径 ``work_dir/exceptions/<workId>/<yyyy-mm-dd-HHMM>.{md,json}``，
+    **每轮一份不覆盖历史**。JSON 里的 ``handled`` 由人就地改；下一轮读清单时
+    已处理的跳过，但提交版本一变就无论 handled 都重做。
+    """
+    now = now or datetime.now()
+    stamp = now.strftime("%Y-%m-%d-%H%M")
+    dest = Path(work_dir) / "exceptions" / str(work_id)
+    dest.mkdir(parents=True, exist_ok=True)
+    md_path = dest / f"{stamp}.md"
+    json_path = dest / f"{stamp}.json"
+
+    entries = list(exceptions)
+    open_entries = [e for e in entries if not e.handled]
+    lines = [f"# 异常清单：{work_id}（{stamp}）", ""]
+    if aborted:
+        lines += [f"**整批已中止**：{aborted}", ""]
+    lines += [f"- 本轮异常：{len(entries)} 份",
+              f"- 待处理：{len(open_entries)} 份", ""]
+    if open_entries:
+        lines += ["| 作答 | 阶段 | 原因 | 要怎么处理 | 细节 |",
+                  "| --- | --- | --- | --- | --- |"]
+        for e in open_entries:
+            guide = REASON_GUIDE.get(e.reason, "未分类异常，人工判断。")
+            detail = (e.detail or "").replace("|", "/")[:120]
+            lines.append(
+                f"| `{e.answer_id}` | {e.stage} | `{e.reason}` | "
+                f"{guide} | {detail} |"
+            )
+    else:
+        lines.append("无待处理项。")
+    lines += ["", "标记已处理：改同名 JSON 里对应条目的 `handled` 为 `true`。",
+              "提交版本变化会无视 `handled` 重新处理。", ""]
+    md_path.write_text("\n".join(lines), encoding="utf-8")
+
+    payload = {
+        "work_id": str(work_id),
+        "generated_at": now.isoformat(timespec="seconds"),
+        "aborted": aborted,
+        "entries": [e.to_dict() for e in entries],
+    }
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                         encoding="utf-8")
+    return md_path, json_path
