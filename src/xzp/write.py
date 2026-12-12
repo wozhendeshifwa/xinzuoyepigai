@@ -688,10 +688,10 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
     超时/异常的处理：先回读，一致则记成功；不一致或无法确认则保留异常，不重发。
     这条路径刻意不做自动重试——请求体没有幂等标记，重发可能重复写分。
 
-    注入 ``state`` 后按 ADR-0002 执行：写前跳过同版本已确认、版本变化且旧版已写过
-    即中止、写后落盘结论、会话失效/回读整表缺行立即中止。整批中止通过
-    :class:`BatchAborted` 抛出（其 ``results`` 带中止前的部分结果）。熔断仍按
-    ``max_consecutive_failures``，不再抛异常，只是提前返回。
+    注入 ``state`` 后按 ADR-0002 执行：同版本「已确认」或「异常」都跳过（异常交人，
+    不自动重试写分），版本变化且旧版已写过即中止、写后落盘结论、会话失效/回读整表
+    缺行/状态落盘失败立即中止。整批中止（含连败熔断）统一通过 :class:`BatchAborted`
+    抛出（其 ``results`` 带中止前的部分结果及触发项）。
     """
     if not dry_run and transport is None:
         raise WriteError("dry_run=False 必须显式注入 transport")
@@ -701,9 +701,26 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
     results: list[WriteResult] = []
     consecutive_failures = 0
 
-    def abort(reason: str) -> None:
+    def _record(state: BatchState | None, item: WriteItem, version: SubmissionVersion,
+                result: WriteResult, status: str) -> None:
+        # 状态落盘失败绝不能被当成传输异常吞掉——那会在「没记下结论」的情况下继续。
+        # 直接抛，由调用方停批。
+        if state is None:
+            return
+        state.record(
+            item.answer_id, version, status=status,
+            target_score=item.score if status == CONFIRMED else None,
+            note=result.error[:200],
+            detail={"reason": result.reconcile.reason} if result.reconcile else {},
+        )
+
+    def abort(reason: str, result: WriteResult | None = None) -> None:
+        # 触发中止那一份也要进 results：调用方要靠它写异常清单。
+        partial = list(results)
+        if result is not None and result not in partial:
+            partial.append(result)
         log(f"[中止] {reason} 停止整批，剩余作答不写。")
-        raise BatchAborted(reason, results)
+        raise BatchAborted(reason, partial)
 
     for index, item in enumerate(plan.items):
         if dry_run:
@@ -717,8 +734,9 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
 
         # 写前状态门槛：先读后写，任何一步判断含糊都停下来交人，不冒险重发。
         if state is not None:
-            if state.should_skip(item.answer_id, version):
-                log(f"[跳过] {item.answer_id} 同版本已确认，不重复写分")
+            existing = state.get(item.answer_id, version)
+            if existing is not None and existing.status in (CONFIRMED, EXCEPTION):
+                log(f"[跳过] {item.answer_id} 同版本状态 {existing.status}，不重复写分")
                 results.append(WriteResult(item.student_no, item.answer_id,
                                            item.score, skipped=True))
                 continue
@@ -736,22 +754,17 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
             if not result.outcome.ok:
                 # 会话失效是 ADR-0002 的整批不可用判据，不等连败 3 份。
                 if result.outcome.raw_kind == "html" and status_code == 200:
-                    if state is not None:
-                        state.record(item.answer_id, version, status=EXCEPTION,
-                                     note=result.error or result.outcome.describe())
-                    abort("写分响应是 HTML 登录页（会话失效），必须先重新登录。")
+                    result.error = result.outcome.describe()
+                    _record(state, item, version, result, EXCEPTION)
+                    abort("写分响应是 HTML 登录页（会话失效），必须先重新登录。", result)
                 # 业务/HTTP 失败不回读，但仍必须守「相邻写请求 ≥5 秒」：
                 # 连续失败时若跳过 sleep，下一份会立刻发出，等于变相突发。
                 result.error = result.outcome.describe()
                 results.append(result)
-                if state is not None:
-                    state.record(item.answer_id, version, status=EXCEPTION,
-                                 note=result.error[:200])
+                _record(state, item, version, result, EXCEPTION)
                 consecutive_failures += 1
                 if consecutive_failures >= max_consecutive_failures:
-                    log(f"[中止] 连续 {consecutive_failures} 份写分失败，达到熔断阈值；"
-                        "停止整批，剩余作答不写。")
-                    break
+                    abort(f"连续 {consecutive_failures} 份写分失败，达到熔断阈值。", result)
                 if index < len(plan.items) - 1:
                     sleep(plan.min_interval_s)
                 continue
@@ -764,7 +777,7 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
             rows = readback()  # type: ignore[misc]
             if not rows:
                 # 整表缺行：导出/作业绑定错了，不能算成单份失败继续写下去。
-                abort("回读整表缺行（成绩表为空），导出或作业绑定错误。")
+                abort("回读整表缺行（成绩表为空），导出或作业绑定错误。", result)
             result.reconcile = reconcile(item.score, rows.get(item.student_no))
         except BatchAborted:
             raise
@@ -772,19 +785,10 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
             result.error = (result.error + "；" if result.error else "") + \
                 f"回读失败：{type(exc).__name__}: {exc}"
         results.append(result)
-        if state is not None:
-            state.record(
-                item.answer_id, version,
-                status=CONFIRMED if result.confirmed else EXCEPTION,
-                target_score=item.score if result.confirmed else None,
-                note=result.error[:200],
-                detail={"reason": result.reconcile.reason} if result.reconcile else {},
-            )
+        _record(state, item, version, result, CONFIRMED if result.confirmed else EXCEPTION)
         consecutive_failures = 0 if result.confirmed else consecutive_failures + 1
         if consecutive_failures >= max_consecutive_failures:
-            log(f"[中止] 连续 {consecutive_failures} 份写分失败，达到熔断阈值；"
-                "停止整批，剩余作答不写。")
-            break
+            abort(f"连续 {consecutive_failures} 份写分失败，达到熔断阈值。", result)
 
         if index < len(plan.items) - 1:
             sleep(plan.min_interval_s)
@@ -796,5 +800,6 @@ def summarise(results: Sequence[WriteResult]) -> dict[str, int]:
     return {
         "total": len(results),
         "confirmed": sum(1 for r in results if r.confirmed),
-        "failed": sum(1 for r in results if not r.confirmed),
+        "skipped": sum(1 for r in results if r.skipped),
+        "failed": sum(1 for r in results if not r.confirmed and not r.skipped),
     }

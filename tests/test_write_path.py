@@ -289,12 +289,15 @@ class ExecuteTests(unittest.TestCase):
             req = _request(score)
             return dataclasses.replace(req, answer_id=ans)
 
-        results = write.execute(
-            plan,
-            request_for=request_for,
-            transport=transport, dry_run=False, readback=lambda: {},
-            sleep=lambda _: None, log=lambda _: None,
-        )
+        with self.assertRaises(write.BatchAborted) as ctx:
+            write.execute(
+                plan,
+                request_for=request_for,
+                transport=transport, dry_run=False, readback=lambda: {},
+                sleep=lambda _: None, log=lambda _: None,
+            )
+        self.assertIn("熔断", ctx.exception.reason)
+        results = ctx.exception.results
         self.assertEqual(len(results), 3)   # 第 4 份没发
         self.assertEqual(sent, ["11111111", "22222222", "33333333"])
         self.assertTrue(all(not r.confirmed for r in results))
@@ -348,7 +351,8 @@ class ExecuteTests(unittest.TestCase):
             sleep=lambda _: None,
             log=lambda _: None,
         )
-        self.assertEqual(write.summarise(results), {"total": 1, "confirmed": 1, "failed": 0})
+        self.assertEqual(write.summarise(results),
+                         {"total": 1, "confirmed": 1, "skipped": 0, "failed": 0})
 
 
 class StateGateTests(unittest.TestCase):
@@ -394,6 +398,33 @@ class StateGateTests(unittest.TestCase):
             self.assertEqual(sent, [])
             self.assertTrue(results[0].skipped)
             self.assertFalse(results[0].confirmed)
+
+    def test_same_version_exception_is_skipped_without_request(self):
+        # ADR-0002:37 —— 异常的交人处理，绝不自动重试写分。
+        tmp, state, version = self._ctx()
+        with tmp:
+            state.record("33333333", version, status=state_module.EXCEPTION,
+                         note="上轮回读不一致")
+            sent = []
+
+            def transport(req):
+                sent.append(req)
+                return 200, '{"status":true}'
+
+            results = self._execute(state, transport=transport)
+            self.assertEqual(sent, [])
+            self.assertTrue(results[0].skipped)
+
+    def test_state_write_failure_is_not_swallowed_as_transport_error(self):
+        # 状态落盘失败绝不能被当成「传输异常→回读」，否则会在没记结论时继续写。
+        tmp, state, version = self._ctx()
+        with tmp:
+            def broken_state(*a, **k):
+                raise state_module.StateError("disk full")
+
+            state.record = broken_state
+            with self.assertRaises(state_module.StateError):
+                self._execute(state)
 
     def test_success_records_confirmed(self):
         tmp, state, version = self._ctx()

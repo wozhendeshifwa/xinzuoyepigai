@@ -111,7 +111,9 @@ results = write.execute(
 
 进度按「作答 + 提交版本」落 `work_dir/state/<workId>.json`（`src/xzp/state.py`），重启后已确认的跳过、版本变化作废旧结论；状态文件损坏即停机，不猜。`execute()` 支持注入 `max_consecutive_failures` 调整熔断阈值。
 
-给 `execute()` 注入 `state=BatchState(work_dir, work_id)` 后，状态门槛与整批中止判据（ADR-0002）真正生效：同版本已确认跳过且不发请求；成功后落 `CONFIRMED`、失败落 `EXCEPTION`；提交版本变化且旧版已写过、HTTP 200 登录页（会话失效）、回读整表缺行三种情况抛 `BatchAborted`（`reason` 说明原因，`results` 带中止前结果），调用方应把它写进异常清单。`dry_run=True` 时完全不碰状态文件。
+给 `execute()` 注入 `state=BatchState(work_dir, work_id)` 后，状态门槛与整批中止判据（ADR-0002）生效：同版本**已确认或异常**都跳过且不发请求（异常交人，不自动重试写分）；成功后落 `CONFIRMED`、失败落 `EXCEPTION`。提交版本变化且旧版已写过、HTTP 200 登录页（会话失效）、回读整表缺行、状态落盘失败，以及连续 3 份失败熔断，均抛 `BatchAborted`（`reason` 说明原因，`results` 带中止前结果及触发项），调用方应把它写进异常清单。`dry_run=True` 时完全不碰状态文件。`summarise()` 把跳过单列，不会把已确认的跳过误报成失败。
+
+注：ADR-0002 的「整批结束再回读一次」尚未落在 `execute()` 里；真实写入仍需用户授权后由调用方补做。
 
 ## 只读试运行
 
