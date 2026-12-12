@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
 
+from .state import CONFIRMED, EXCEPTION, WRITTEN, BatchState, SubmissionVersion
+
 SAVE_REVIEW_PATH = "/mooc2-ans/work/library/save-review"
 
 # 保守设定：串行、单请求在途、相邻写请求 ≥5 秒。
@@ -97,6 +99,19 @@ class QuestionScore:
 
 class WriteError(RuntimeError):
     """写分链路的硬失败：字段缺失、返回不可判、回读不一致。"""
+
+
+class BatchAborted(WriteError):
+    """整批不可用（ADR-0002）：必须停下来交人处理，不能继续写后面的。
+
+    ``results`` 是中止前已经产出的结果，调用方仍应把它们写进异常清单。
+    中止本身不代表前面的写分失败了——只代表这一批不能自动跑完。
+    """
+
+    def __init__(self, reason: str, results: Sequence["WriteResult"] | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.results: list[WriteResult] = list(results or [])
 
 
 # --------------------------------------------------------------------------- #
@@ -648,6 +663,8 @@ class WriteResult:
     outcome: WriteOutcome | None = None
     reconcile: ReconcileResult | None = None
     error: str = ""
+    # ADR-0002：已确认且版本相同 ⇒ 跳过，不发请求。跳过不是「成功」。
+    skipped: bool = False
 
     @property
     def confirmed(self) -> bool:
@@ -660,15 +677,21 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
             sleep: Callable[[float], None] = time.sleep,
             log: Callable[[str], None] = print,
             max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
+            state: BatchState | None = None,
             ) -> list[WriteResult]:
     """按计划串行执行。
 
-    ``dry_run=True``（默认）时**不调用 transport，不发任何请求**，只打印将要做什么。
-    ``dry_run=False`` 时必须显式提供 ``transport`` 与 ``readback``：写完之后一定要回读，
-    没有回读能力的写入调用在本模块里不被接受。
+    ``dry_run=True``（默认）时**不调用 transport、不碰状态文件、不发任何请求**，
+    只打印将要做什么。``dry_run=False`` 时必须显式提供 ``transport`` 与 ``readback``：
+    写完之后一定要回读，没有回读能力的写入调用在本模块里不被接受。
 
     超时/异常的处理：先回读，一致则记成功；不一致或无法确认则保留异常，不重发。
     这条路径刻意不做自动重试——请求体没有幂等标记，重发可能重复写分。
+
+    注入 ``state`` 后按 ADR-0002 执行：同版本「已确认」或「异常」都跳过（异常交人，
+    不自动重试写分），版本变化且旧版已写过即中止、写后落盘结论、会话失效/回读整表
+    缺行/状态落盘失败立即中止。整批中止（含连败熔断）统一通过 :class:`BatchAborted`
+    抛出（其 ``results`` 带中止前的部分结果及触发项）。
     """
     if not dry_run and transport is None:
         raise WriteError("dry_run=False 必须显式注入 transport")
@@ -677,6 +700,28 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
 
     results: list[WriteResult] = []
     consecutive_failures = 0
+
+    def _record(state: BatchState | None, item: WriteItem, version: SubmissionVersion,
+                result: WriteResult, status: str) -> None:
+        # 状态落盘失败绝不能被当成传输异常吞掉——那会在「没记下结论」的情况下继续。
+        # 直接抛，由调用方停批。
+        if state is None:
+            return
+        state.record(
+            item.answer_id, version, status=status,
+            target_score=item.score if status == CONFIRMED else None,
+            note=result.error[:200],
+            detail={"reason": result.reconcile.reason} if result.reconcile else {},
+        )
+
+    def abort(reason: str, result: WriteResult | None = None) -> None:
+        # 触发中止那一份也要进 results：调用方要靠它写异常清单。
+        partial = list(results)
+        if result is not None and result not in partial:
+            partial.append(result)
+        log(f"[中止] {reason} 停止整批，剩余作答不写。")
+        raise BatchAborted(reason, partial)
+
     for index, item in enumerate(plan.items):
         if dry_run:
             log(f"[dry-run] 将写 {item.student_no} / {item.answer_id} -> {item.score} 分")
@@ -685,38 +730,65 @@ def execute(plan: WritePlan, *, request_for: Callable[[str, str, int], ScoreWrit
 
         request = request_for(item.student_no, item.answer_id, item.score)
         request.validate()
+        version = SubmissionVersion(request.upload_time_stamp, request.upload_enc)
+
+        # 写前状态门槛：先读后写，任何一步判断含糊都停下来交人，不冒险重发。
+        if state is not None:
+            existing = state.get(item.answer_id, version)
+            if existing is not None and existing.status in (CONFIRMED, EXCEPTION):
+                log(f"[跳过] {item.answer_id} 同版本状态 {existing.status}，不重复写分")
+                results.append(WriteResult(item.student_no, item.answer_id,
+                                           item.score, skipped=True))
+                continue
+            stored = state.stored(item.answer_id)
+            if stored is not None and stored.version != version and stored.status in (
+                WRITTEN, CONFIRMED,
+            ):
+                abort(f"{item.answer_id} 提交版本变化，且旧版本已写过分（状态 {stored.status}）；"
+                      "覆盖旧结果需人工决定。")
+
         result = WriteResult(item.student_no, item.answer_id, item.score)
         try:
             status_code, body = transport(request)  # type: ignore[misc]
             result.outcome = classify_response(status_code, body)
             if not result.outcome.ok:
+                # 会话失效是 ADR-0002 的整批不可用判据，不等连败 3 份。
+                if result.outcome.raw_kind == "html" and status_code == 200:
+                    result.error = result.outcome.describe()
+                    _record(state, item, version, result, EXCEPTION)
+                    abort("写分响应是 HTML 登录页（会话失效），必须先重新登录。", result)
                 # 业务/HTTP 失败不回读，但仍必须守「相邻写请求 ≥5 秒」：
                 # 连续失败时若跳过 sleep，下一份会立刻发出，等于变相突发。
                 result.error = result.outcome.describe()
                 results.append(result)
+                _record(state, item, version, result, EXCEPTION)
                 consecutive_failures += 1
                 if consecutive_failures >= max_consecutive_failures:
-                    log(f"[中止] 连续 {consecutive_failures} 份写分失败，达到熔断阈值；"
-                        "停止整批，剩余作答不写。")
-                    break
+                    abort(f"连续 {consecutive_failures} 份写分失败，达到熔断阈值。", result)
                 if index < len(plan.items) - 1:
                     sleep(plan.min_interval_s)
                 continue
+        except BatchAborted:
+            raise
         except Exception as exc:  # noqa: BLE001 - 超时/连接中断都走回读分支
             result.error = f"传输异常：{type(exc).__name__}: {exc}"
             # 不直接判失败：可能服务端已提交。下面统一走回读。
         try:
             rows = readback()  # type: ignore[misc]
+            if not rows:
+                # 整表缺行：导出/作业绑定错了，不能算成单份失败继续写下去。
+                abort("回读整表缺行（成绩表为空），导出或作业绑定错误。", result)
             result.reconcile = reconcile(item.score, rows.get(item.student_no))
+        except BatchAborted:
+            raise
         except Exception as exc:  # noqa: BLE001
             result.error = (result.error + "；" if result.error else "") + \
                 f"回读失败：{type(exc).__name__}: {exc}"
         results.append(result)
+        _record(state, item, version, result, CONFIRMED if result.confirmed else EXCEPTION)
         consecutive_failures = 0 if result.confirmed else consecutive_failures + 1
         if consecutive_failures >= max_consecutive_failures:
-            log(f"[中止] 连续 {consecutive_failures} 份写分失败，达到熔断阈值；"
-                "停止整批，剩余作答不写。")
-            break
+            abort(f"连续 {consecutive_failures} 份写分失败，达到熔断阈值。", result)
 
         if index < len(plan.items) - 1:
             sleep(plan.min_interval_s)
@@ -728,5 +800,6 @@ def summarise(results: Sequence[WriteResult]) -> dict[str, int]:
     return {
         "total": len(results),
         "confirmed": sum(1 for r in results if r.confirmed),
-        "failed": sum(1 for r in results if not r.confirmed),
+        "skipped": sum(1 for r in results if r.skipped),
+        "failed": sum(1 for r in results if not r.confirmed and not r.skipped),
     }
