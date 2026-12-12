@@ -73,13 +73,21 @@ class MajorityPolicyTest(unittest.TestCase):
         self.assertFalse(judgement.auto_writable)
         self.assertIn("point_disagreement", judgement.blocking)
 
-    def test_low_confidence_blocks_even_with_majority(self) -> None:
+    def test_low_confidence_blocks_when_majority_says_low(self) -> None:
+        points = _points()
+        judgement = grading.decide(
+            _outcome(_run(points), _run(points, confidence="低"), _run(points, confidence="低")),
+            policy="majority")
+        self.assertFalse(judgement.auto_writable)
+        self.assertIn("low_confidence", judgement.blocking)
+
+    def test_single_run_low_confidence_is_noise(self) -> None:
+        # 三轮里只有一轮说「低」：题多时更像抖动，不能因此整份不可写。
         points = _points()
         judgement = grading.decide(
             _outcome(_run(points), _run(points, confidence="低"), _run(points)),
             policy="majority")
-        self.assertFalse(judgement.auto_writable)
-        self.assertIn("low_confidence", judgement.blocking)
+        self.assertTrue(judgement.auto_writable)
 
 
 if __name__ == "__main__":

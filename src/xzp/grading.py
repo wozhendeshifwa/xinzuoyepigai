@@ -372,8 +372,8 @@ def decide(outcome: RepeatedGradeResult, *, policy: str = "unanimous",
     for run in runs:
         if any(point_id not in run.points for point_id in expected_points):
             blocking.append("missing_points")
-        if set(run.confidence) != expected_questions:
-            blocking.append("question_set_mismatch")
+        # 把握度缺项不单独判死：学生跳过某题时模型常常不写这一题的把握度，
+        # 得分点覆盖（missing_points）才是「读没读全」的硬判据。
 
     points: dict[str, str] = {}
     minority: list[str] = []
@@ -397,9 +397,9 @@ def decide(outcome: RepeatedGradeResult, *, policy: str = "unanimous",
 
     if ties:
         blocking.append("point_tie")
-    # 把握度不参与「多数表决」：只要任意一轮说「低」，就说明这个点模型自己也不确定，
-    # 这种不确定性不该被另外两轮的「高」平均掉。
-    if any(value == "低" for run in runs for value in run.confidence.values()):
+    # 把握度按多数派算：三轮里只有一轮说「低」更像噪声（题多时尤其如此），
+    # 两轮说低才说明这个词模型自己反复不确定。单轮的「低」仍留在 minor 证据里。
+    if any(value == "低" for value in confidence.values()):
         blocking.append("low_confidence")
 
     raw_total = scope.raw_score(points) if not ties else 0.0

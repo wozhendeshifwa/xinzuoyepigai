@@ -110,9 +110,10 @@ def process_one(cfg: config.Config, api: lms.Lms, session: browser.Session,
     if not payload.get("auto_writable") or target is None:
         # 判不动的交人：落一条异常状态，下一轮不再重判同一份（ADR-0002）。
         # 版本用提交时间：学生重交会改提交时间，届时这份会重新处理。
-        batch.record(answer_id, version, status=state.EXCEPTION,
-                     note="判分不可写：" + ",".join(blocking),
-                     detail={"consistency": consistency, "reasons": blocking})
+        if not dry_run:
+            batch.record(answer_id, version, status=state.EXCEPTION,
+                         note="判分不可写：" + ",".join(blocking),
+                         detail={"consistency": consistency, "reasons": blocking})
         return f"判分不可写：{','.join(blocking)}"
     if dry_run:
         return f"判分完成（dry-run，目标分 {target}）"

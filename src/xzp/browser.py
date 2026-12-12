@@ -106,7 +106,13 @@ def session_start(agent_name: str = "xzp", project: str = "xinzuoyepigai",
 
 
 def session_stop(session_id: str) -> None:
-    _run(["session", "stop", session_id, "--json"])
+    """停会话。会话已经被平台回收时视作成功，不让收尾动作把整批结论带崩。"""
+    try:
+        _run(["session", "stop", session_id, "--json"])
+    except BskError as exc:
+        if "not registered" in str(exc):
+            return
+        raise
 
 
 def open_tab(session: Session, url: str) -> int:
