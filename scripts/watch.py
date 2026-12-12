@@ -171,12 +171,18 @@ def main(argv: list[str] | None = None) -> int:
                     api.close()
                 except Exception:  # noqa: BLE001 - 旧会话可能已经没了
                     pass
-                session = browser.session_start(agent_name="xzp-watch")
+                try:
+                    session = browser.session_start(agent_name="xzp-watch")
+                except browser.BskError as inner:
+                    # 连会话都建不起来，多半是 daemon 没了（daemon 空闲十分钟会自己退）。
+                    # 退出码 3 交给外层启动器：它负责把 daemon 拉起来再跑。
+                    log(f"无法重建会话（daemon 可能已退出）：{inner}")
+                    return 3
                 api = lms.Lms(cfg, session)
                 try:
                     api.prepare()
                 except browser.BskError as inner:
-                    log(f"重建会话失败，稍后重试：{inner}")
+                    log(f"新会话打不开页面，稍后重试：{inner}")
                 handled = 0
             if args.once:
                 return 0
