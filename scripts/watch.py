@@ -86,43 +86,48 @@ def process_one(cfg: config.Config, api: lms.Lms, session: browser.Session,
     """处理一份：取数 → 判分 → （可写）写分 + 回读。返回一句结论。"""
     out_root = cfg.work_dir / "trial" / work_id
     batch = state.BatchState(cfg.work_dir, work_id)
-    rec = ingest_one(cfg, api, work_id, answer_id, row_status)
-    if not rec.get("ok"):
-        return f"取数失败：{rec.get('reason')}"
-
-    page_paths = sorted((out_root / f"{answer_id}_pages").glob("p*.png"))
     rb = rubric.load(work_id)
-    grading.ensure_egress_allowed(cfg, page_paths)
-    outcome = grading.grade_repeated(cfg, page_paths, runs=runs, rb=rb)
-    judgement = grading.decide(outcome, policy=consistency, rb=rb)
-    payload = run_batch._outcome_payload(work_id, answer_id, len(page_paths),
-                                         outcome, runs, consistency, rb)
-    run_batch._save_cache(out_root, answer_id, payload)
-    if not judgement.auto_writable:
-        # 判不动的交人：落一条异常状态，下一轮不再重判同一份（ADR-0002）。
-        # 版本用提交时间占位：学生重交会改提交时间，届时这份会重新处理。
-        version = state.SubmissionVersion(upload_time_stamp=submit_time, upload_enc="")
-        batch.record(answer_id, version, status=state.EXCEPTION,
-                     note="判分不可写：" + ",".join(judgement.blocking),
-                     detail={"consistency": consistency,
-                             "reasons": judgement.blocking})
-        return f"判分完成但不可写：{','.join(judgement.blocking)}"
-    if dry_run:
-        return f"判分完成（dry-run，目标分 {judgement.final_score}）"
-
-    # 版本用提交时间（名单里的），不用批阅页里按渲染时刻生成的 uploadTimeStamp。
     version = state.SubmissionVersion(upload_time_stamp=submit_time, upload_enc="")
+
+    # 已有判分缓存就不要再花一次模型调用：缓存里的逐轮得分点足够重算结论。
+    cached = run_batch._load_cache(out_root, answer_id)
+    if cached is not None:
+        payload = run_batch.redecide_cache(cached, policy=consistency, rb=rb)
+        run_batch._save_cache(out_root, answer_id, payload)
+    else:
+        rec = ingest_one(cfg, api, work_id, answer_id, row_status)
+        if not rec.get("ok"):
+            return f"取数失败：{rec.get('reason')}"
+        page_paths = sorted((out_root / f"{answer_id}_pages").glob("p*.png"))
+        grading.ensure_egress_allowed(cfg, page_paths)
+        outcome = grading.grade_repeated(cfg, page_paths, runs=runs, rb=rb)
+        payload = run_batch._outcome_payload(work_id, answer_id, len(page_paths),
+                                             outcome, runs, consistency, rb)
+        run_batch._save_cache(out_root, answer_id, payload)
+
+    target = payload.get("final_score")
+    blocking = list(payload.get("reasons") or [])
+    if not payload.get("auto_writable") or target is None:
+        # 判不动的交人：落一条异常状态，下一轮不再重判同一份（ADR-0002）。
+        # 版本用提交时间：学生重交会改提交时间，届时这份会重新处理。
+        batch.record(answer_id, version, status=state.EXCEPTION,
+                     note="判分不可写：" + ",".join(blocking),
+                     detail={"consistency": consistency, "reasons": blocking})
+        return f"判分不可写：{','.join(blocking)}"
+    if dry_run:
+        return f"判分完成（dry-run，目标分 {target}）"
+
     if batch.should_skip(answer_id, version):
         return "已确认写过，跳过"
     verdict, detail = write_scores.write_one(session, cfg, work_id, answer_id,
-                                             judgement.final_score, dry_run=False)
+                                             int(target), dry_run=False)
     if verdict == "confirmed":
         batch.record(answer_id, version, status=state.CONFIRMED,
-                     target_score=judgement.final_score, note=detail,
+                     target_score=int(target), note=detail,
                      detail={"ui": True, "consistency": consistency})
-        return f"已写分 {judgement.final_score} 并回读一致"
+        return f"已写分 {target} 并回读一致"
     batch.record(answer_id, version, status=state.EXCEPTION,
-                 target_score=judgement.final_score, note=detail,
+                 target_score=int(target), note=detail,
                  detail={"ui": True, "consistency": consistency})
     return f"写分异常：{detail}"
 
