@@ -97,6 +97,12 @@ def process_one(cfg: config.Config, api: lms.Lms, session: browser.Session,
     else:
         rec = ingest_one(cfg, api, work_id, answer_id, row_status)
         if not rec.get("ok"):
+            # 取不到附件也要落状态：否则每一轮都会重新去平台翻同一份，白跑。
+            if not dry_run:
+                batch.record(answer_id, version, status=state.EXCEPTION,
+                             note=f"取数失败：{rec.get('reason')}",
+                             detail={"stage": "ingest", "reason": rec.get("reason"),
+                                     "detail": rec.get("detail", "")})
             return f"取数失败：{rec.get('reason')}"
         page_paths = sorted((out_root / f"{answer_id}_pages").glob("p*.png"))
         grading.ensure_egress_allowed(cfg, page_paths)
@@ -120,6 +126,8 @@ def process_one(cfg: config.Config, api: lms.Lms, session: browser.Session,
 
     if batch.should_skip(answer_id, version):
         return "已确认写过，跳过"
+    # 判分要跑好几分钟，daemon 可能已经把会话回收了；写分前先确认会话可用。
+    session = browser.ensure_session(session, agent_name="xzp-watch")
     verdict, detail = write_scores.write_one(session, cfg, work_id, answer_id,
                                              int(target), dry_run=False)
     if verdict == "confirmed":
@@ -153,51 +161,23 @@ def main(argv: list[str] | None = None) -> int:
     try:
         api.prepare()
         while True:
-            assignments = api.list_assignments_dom()
-            work = [a for a in assignments
-                    if a.unreviewed > 0 and (not targets or a.work_id in targets)]
-            unsupported = [a for a in work if a.work_id not in _supported_work_ids()]
-            if unsupported:
-                titles = "、".join(f"{a.title}({a.work_id})" for a in unsupported)
-                log(f"跳过没有评分细则的作业：{titles}")
-            work = [a for a in work if a.work_id in _supported_work_ids()]
-            if not work:
-                if args.once:
-                    log("没有待批的受支持作业。")
-                    return 0
-                time.sleep(args.interval)
-                continue
-
-            handled = 0
-            for assignment in work:
-                if handled >= args.max_per_cycle:
-                    break
-                for row in pending_rows(api, assignment.work_id):
-                    if handled >= args.max_per_cycle:
-                        break
-                    batch = state.BatchState(cfg.work_dir, assignment.work_id)
-                    version = state.SubmissionVersion(
-                        upload_time_stamp=row.submit_time or "", upload_enc="")
-                    stored = batch.stored(row.answer_id)
-                    # 已确认过的、或这一版已经判过并记为异常的，都不再重复处理；
-                    # 学生重交会改提交时间，届时自然重新排队。
-                    if stored is not None and (
-                            stored.confirmed or stored.version == version):
-                        continue
-                    try:
-                        result = process_one(
-                            cfg, api, session, assignment.work_id, row.answer_id,
-                            row.status, row.submit_time or "", runs=args.runs,
-                            consistency=args.consistency, dry_run=args.dry_run)
-                    except write_scores.LoginExpired as exc:
-                        log(f"会话失效，停止监听：{exc}")
-                        return 2
-                    except grading.GradingError as exc:
-                        log(f"{row.answer_id} 判分失败：{exc}")
-                        handled += 1
-                        continue
-                    log(f"{assignment.title} {row.answer_id}：{result}")
-                    handled += 1
+            try:
+                handled = _run_cycle(args, cfg, api, session)
+            except browser.BskError as exc:
+                # 浏览器层错误（会话被回收、页面结构瞬时异常）不该结束监听：
+                # 换一个会话，下一轮继续。已经写成功的都在状态文件里，不会重写。
+                log(f"浏览器层错误，重建会话后继续：{exc}")
+                try:
+                    api.close()
+                except Exception:  # noqa: BLE001 - 旧会话可能已经没了
+                    pass
+                session = browser.session_start(agent_name="xzp-watch")
+                api = lms.Lms(cfg, session)
+                try:
+                    api.prepare()
+                except browser.BskError as inner:
+                    log(f"重建会话失败，稍后重试：{inner}")
+                handled = 0
             if args.once:
                 return 0
             time.sleep(args.interval)
@@ -209,9 +189,53 @@ def main(argv: list[str] | None = None) -> int:
         browser.session_stop(session.session_id)
 
 
-def _supported_work_ids() -> set[str]:
-    """当前有评分细则的作业（见 ``src/xzp/rubrics/`` 与内置细则）。"""
-    return rubric.supported()
+def _run_cycle(args: argparse.Namespace, cfg: config.Config, api: lms.Lms,
+               session: browser.Session) -> int:
+    """跑一轮：扫作业 → 处理最多 ``max_per_cycle`` 份。返回本轮处理份数。"""
+    targets = {str(work_id) for work_id in args.work_id}
+    assignments = api.list_assignments_dom()
+    work = [a for a in assignments
+            if a.unreviewed > 0 and (not targets or a.work_id in targets)]
+    unsupported = [a for a in work if a.work_id not in rubric.supported()]
+    if unsupported:
+        titles = "、".join(f"{a.title}({a.work_id})" for a in unsupported)
+        log(f"跳过没有评分细则的作业：{titles}")
+    work = [a for a in work if a.work_id in rubric.supported()]
+    if not work:
+        return 0
+
+    handled = 0
+    for assignment in work:
+        if handled >= args.max_per_cycle:
+            break
+        for row in pending_rows(api, assignment.work_id):
+            if handled >= args.max_per_cycle:
+                break
+            batch = state.BatchState(cfg.work_dir, assignment.work_id)
+            version = state.SubmissionVersion(
+                upload_time_stamp=row.submit_time or "", upload_enc="")
+            stored = batch.stored(row.answer_id)
+            # 已确认过的、或这一版已经判过并记为异常的，都不再重复处理；
+            # 学生重交会改提交时间，届时自然重新排队。
+            if stored is not None and (stored.confirmed or stored.version == version):
+                continue
+            if not browser.session_alive(session):
+                raise browser.BskError("会话已被回收")
+            try:
+                result = process_one(
+                    cfg, api, session, assignment.work_id, row.answer_id,
+                    row.status, row.submit_time or "", runs=args.runs,
+                    consistency=args.consistency, dry_run=args.dry_run)
+            except write_scores.LoginExpired as exc:
+                log(f"会话失效，停止监听：{exc}")
+                raise
+            except grading.GradingError as exc:
+                log(f"{row.answer_id} 判分失败：{exc}")
+                handled += 1
+                continue
+            log(f"{assignment.title} {row.answer_id}：{result}")
+            handled += 1
+    return handled
 
 
 if __name__ == "__main__":

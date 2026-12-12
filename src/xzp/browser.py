@@ -115,6 +115,20 @@ def session_stop(session_id: str) -> None:
         raise
 
 
+def session_alive(session: Session) -> bool:
+    """会话是否还活着。daemon 会把长时间没动作的会话回收，长跑前必须先问一次。"""
+    try:
+        _run(["tab", "list", "--session", session.session_id, "--json"], timeout=30)
+        return True
+    except BskError:
+        return False
+
+
+def ensure_session(session: Session, agent_name: str = "xzp") -> Session:
+    """会话被回收就换一个新的，返回可用的会话（调用方要接住返回值）。"""
+    return session if session_alive(session) else session_start(agent_name=agent_name)
+
+
 def open_tab(session: Session, url: str) -> int:
     """在会话窗口里直接开一个新标签页并载入 ``url``。
 

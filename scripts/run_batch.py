@@ -53,6 +53,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--consistency", choices=grading.CONSISTENCY_POLICIES,
                         default="majority",
                         help="写分门槛：unanimous=三轮逐点全一致，majority=2/3 多数（默认）")
+    parser.add_argument("--only", action="append", default=[],
+                        help="只处理指定 answerId（可重复），用于补判某一份")
     parser.add_argument("--redecide", action="store_true",
                         help="不调模型，只按现有缓存重算结论（判分口径变了时用）")
     return parser
@@ -265,7 +267,8 @@ def build_outputs(work_id: str, out_root: Path, records: list[dict],
 
     for rec in records:
         answer_id = rec.get("answer_id", "")
-        if not rec.get("ok"):
+        cached = _load_cache(out_root, answer_id)
+        if not rec.get("ok") and cached is None:
             reason = {"no_attachment": "no_attachment",
                       "no_objectid": "no_objectid"}.get(rec.get("reason", ""),
                                                         "attachment_unreadable")
@@ -274,7 +277,6 @@ def build_outputs(work_id: str, out_root: Path, records: list[dict],
                 reason=reason, detail=rec.get("detail", "")))
             continue
 
-        cached = _load_cache(out_root, answer_id)
         if cached is None:
             exceptions.append(report.ExceptionEntry(
                 answer_id=answer_id, work_id=work_id, stage="grade",
@@ -336,6 +338,9 @@ def main(argv: list[str] | None = None) -> int:
         records = json.loads(manifest_path.read_text(encoding="utf-8"))["records"]
         if args.limit:
             records = records[:args.limit]
+    if args.only:
+        wanted = set(args.only)
+        records = [rec for rec in records if str(rec.get("answer_id")) in wanted]
         print(f"复用 manifest：{manifest_path}（{len(records)} 条）", flush=True)
 
     if args.no_grade:

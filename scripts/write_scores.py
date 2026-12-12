@@ -224,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
                     skipped += 1
                     print(f"[{index}/{len(items)}] {answer_id} 已确认写过，跳过", flush=True)
                     continue
+                if not browser.session_alive(session):
+                    session = browser.session_start(agent_name="xzp-write")
                 verdict, detail = write_one(session, cfg, work_id, answer_id, target,
                                             dry_run=args.dry_run)
                 if verdict == "dry_run":
