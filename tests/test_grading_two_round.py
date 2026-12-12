@@ -77,6 +77,15 @@ class TwoRoundAvgPolicyTest(unittest.TestCase):
             policy="two_round_avg")
         self.assertTrue(judgement.auto_writable)
 
+    def test_all_none_is_not_written(self) -> None:
+        # 全部得分点 none 既可能是白卷，也可能是扫描件读不出来；不自动写 0 分。
+        blank = {p.id: NONE for p in rubric.POINTS}
+        judgement = grading.decide(
+            _outcome(_run(blank, "qwen3.7-plus"), _run(blank, "qwen3.7-plus")),
+            policy="two_round_avg")
+        self.assertFalse(judgement.auto_writable)
+        self.assertIn("zero_score", judgement.blocking)
+
 
 if __name__ == "__main__":
     unittest.main()

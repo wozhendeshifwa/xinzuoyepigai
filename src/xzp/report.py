@@ -24,13 +24,15 @@ REASON_GUIDE: dict[str, str] = {
     "attachment_unreadable": "附件下载或校验失败（非 PDF / 字节数不符 / 0 页）。让学重传或人工下载检查。",
     "possible_missing_page": "页数明显少于题目量，疑似漏页。人工核对是否需要打回。",
     "low_confidence": "模型对某题把握为「低」。人工判这份。",
-    "point_disagreement": "三次重复判分的得分点档位不一致。人工判这份。",
-    "point_tie": "某个得分点三次判分各不相同（1-1-1），没有多数可用。人工判这份。",
+    "point_disagreement": "两次重复判分的得分点档位不一致。人工判这份。",
+    "point_tie": "某个得分点两次判分不一致，取不到多数。人工判这份。",
     "missing_points": "某一轮漏了得分点，逐点比较不成立。重跑；仍漏则人工。",
     "question_set_mismatch": "某一轮题号集合与其他轮不同，说明读题不稳定。人工判这份。",
-    "insufficient_runs": "只判了一次，不构成稳定性证据。要自动写分须至少三次重复判分。",
+    "insufficient_runs": "只判了一轮，不构成稳定性证据。要自动写分须至少两轮独立判分。",
     "unparseable_output": "模型输出不是合法 JSON 或缺少得分点。可重跑一次；仍失败则人工。",
     "score_out_of_range": "算出的分越界。检查评分细则或模型输出。",
+    "zero_score": "两轮都把全部得分点判成 none（原始分 0）。可能是白卷，也可能是扫描件读不出来——"
+                  "不自动写 0 分，人工看一眼再定。",
     "no_submission_content": "整份空白。不写分。",
     "off_topic": "与五题考点零对应。不写分。",
     "write_failed": "写分请求没走通（页面动作失败、总分未随逐题分更新）。去平台看这份是否已批，人工补写。",
@@ -38,7 +40,7 @@ REASON_GUIDE: dict[str, str] = {
     "session_expired": "登录态失效。重新登录教师账号后重跑；已确认的不会重写。",
 }
 
-#: 稳定性判定最少轮次；与研究文件的「三次重复调用」口径一致。
+#: 稳定性判定最少轮次（ADR-0007：两轮）。
 MIN_STABILITY_RUNS = 2
 
 
@@ -53,7 +55,7 @@ class GradedItem:
     final_score: int | None = None
     confidence: dict[str, str] = field(default_factory=dict)
     pages: int = 0
-    # 重复判分的聚合判定。默认不可自动写分：判定必须来自显式的三次比较。
+    # 重复判分的聚合判定。默认不可自动写分：判定必须来自显式的多轮比较。
     auto_writable: bool = False
     reasons: list[str] = field(default_factory=list)
     disagreements: list[str] = field(default_factory=list)
@@ -116,7 +118,7 @@ def build_report(items: Iterable[GradedItem], exceptions: Iterable[ExceptionEntr
     """生成 Markdown 报告。写给人看，不写进仓库时由调用方决定。
 
     ``runs`` 是本次判分的重复次数。少于 :data:`MIN_STABILITY_RUNS` 时报告顶部
-    必须明确写出「单次判分，不构成稳定性证据」——否则一份「三次一致」的报告
+    必须明确写出「单轮判分，不构成稳定性证据」——否则一份「两轮一致」的报告
     与「只判了一次」的报告看起来一样。
     """
     items = list(items)
@@ -177,7 +179,7 @@ def build_report(items: Iterable[GradedItem], exceptions: Iterable[ExceptionEntr
 
     lines += ["## 边界", "",
               "- 报告只含平台 `answerId` 与分数，不含姓名、学号与作答内容。",
-              "- `可自动写分=是` 只表示三次判分逐得分点一致，**不表示判分正确**："
+              "- `可自动写分=是` 只表示两轮判分落在同一档，**不表示判分正确**："
               "研究记录过模型系统性偏严，首次真实试点必须人工抽检。",
               "- 本报告不构成写分授权；写分须单独授权并逐份回读对账。", ""]
     return "\n".join(lines)

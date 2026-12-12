@@ -55,15 +55,13 @@ def pending_jobs(cfg: config.Config, work_id: str) -> list[dict]:
     return jobs
 
 
-MODELS: list[str] = []
-
-
-def grade_one(cfg: config.Config, work_id: str, job: dict, *, runs: int) -> str:
+def grade_one(cfg: config.Config, work_id: str, job: dict, *, runs: int,
+              models: list[str]) -> str:
     answer_id, pages, out_root = job["answer_id"], job["pages"], job["out_root"]
     rb = rubric.load(work_id)
     grading.ensure_egress_allowed(cfg, pages)
     try:
-        outcome = grading.grade_repeated(cfg, pages, runs=runs, rb=rb, models=MODELS)
+        outcome = grading.grade_repeated(cfg, pages, runs=runs, rb=rb, models=models)
     except grading.GradingError as exc:
         return f"{answer_id} 判分失败：{exc}"
     payload = run_batch._outcome_payload(work_id, answer_id, len(pages), outcome,
@@ -84,9 +82,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cfg = config.load_config()
-    global MODELS
-    MODELS = [m.strip() for m in args.models.split(",") if m.strip()]
-    _say(f"模型：{MODELS}，每份 {args.runs} 轮")
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    _say(f"模型：{models}，每份 {args.runs} 轮")
     jobs: list[tuple[str, dict]] = []
     for work_id in args.work_id:
         jobs_for_work = pending_jobs(cfg, str(work_id))
@@ -103,7 +100,8 @@ def main(argv: list[str] | None = None) -> int:
     done = 0
     failed = 0
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = {pool.submit(grade_one, cfg, work_id, job, runs=args.runs): (work_id, job)
+        futures = {pool.submit(grade_one, cfg, work_id, job, runs=args.runs,
+                               models=models): (work_id, job)
                    for work_id, job in jobs}
         for future in as_completed(futures):
             done += 1

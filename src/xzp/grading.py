@@ -463,12 +463,16 @@ def _decide_two_round_avg(outcome: RepeatedGradeResult,
         for question, value in run.confidence.items():
             confidence.setdefault(question, value)
 
+    # 原始分 0 = 全部得分点 none。可能是真白卷，也可能是扫描件读不出来；
+    # 两种情况都不该由机器静默写 0 分，交人看（实测有整份 9 页扫描被判成全 none）。
+    blocking = ["zero_score"] if chosen.raw_total <= 0 else []
+
     return Judgement(
         points=dict(chosen.points),
         confidence=confidence,
         raw_total=chosen.raw_total,
         final_score=final_score,
-        blocking=[],
+        blocking=blocking,
         minority=list(outcome.disagreements),
     )
 

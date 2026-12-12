@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="只取数与渲染，不调用模型")
     parser.add_argument("--consistency", choices=grading.CONSISTENCY_POLICIES,
                         default="two_round_avg",
-                        help="写分门槛：unanimous=三轮逐点全一致，majority=2/3 多数（默认）")
+                        help="写分门槛：two_round_avg=两轮取平均/以权威模型为准（默认），unanimous=逐点全一致，majority=2/3 多数")
     parser.add_argument("--only", action="append", default=[],
                         help="只处理指定 answerId（可重复），用于补判某一份")
     parser.add_argument("--redecide", action="store_true",
@@ -192,7 +192,7 @@ def redecide_cache(payload: dict, *, policy: str,
                   rb: rubric.Rubric | None = None) -> dict:
     """按判分缓存里留下的逐轮得分点重算结论，**不重新调用模型**。
 
-    判分口径改变（例如从「三轮全一致」放宽到「2/3 多数」）时，已花的模型调用
+    判分口径改变（例如从「三轮全一致」放宽到「两轮取平均」）时，已花的模型调用
     不该重花：缓存里本来就有每一轮的得分点。
     """
     run_points = [dict(p) for p in payload.get("run_points") or []]
