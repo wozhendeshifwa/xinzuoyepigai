@@ -111,6 +111,8 @@ results = write.execute(
 
 进度按「作答 + 提交版本」落 `work_dir/state/<workId>.json`（`src/xzp/state.py`），重启后已确认的跳过、版本变化作废旧结论；状态文件损坏即停机，不猜。`execute()` 支持注入 `max_consecutive_failures` 调整熔断阈值。
 
+给 `execute()` 注入 `state=BatchState(work_dir, work_id)` 后，状态门槛与整批中止判据（ADR-0002）真正生效：同版本已确认跳过且不发请求；成功后落 `CONFIRMED`、失败落 `EXCEPTION`；提交版本变化且旧版已写过、HTTP 200 登录页（会话失效）、回读整表缺行三种情况抛 `BatchAborted`（`reason` 说明原因，`results` 带中止前结果），调用方应把它写进异常清单。`dry_run=True` 时完全不碰状态文件。
+
 ## 只读试运行
 
 ```powershell

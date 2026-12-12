@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from xzp import state as state_module  # noqa: E402
 from xzp import write  # noqa: E402
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -347,6 +349,116 @@ class ExecuteTests(unittest.TestCase):
             log=lambda _: None,
         )
         self.assertEqual(write.summarise(results), {"total": 1, "confirmed": 1, "failed": 0})
+
+
+class StateGateTests(unittest.TestCase):
+    """ADR-0002 的状态门槛：跳过、落盘、三种整批中止。"""
+
+    def _ctx(self):
+        tmp = tempfile.TemporaryDirectory()
+        work_dir = Path(tmp.name)
+        state = state_module.BatchState(work_dir, "44444444")
+        version = state_module.SubmissionVersion("1700000000000", "uploadEnc_fake_0002")
+        return tmp, state, version
+
+    def _execute(self, state, *, transport=None, rows=None, items=None):
+        plan = write.plan_writes(
+            "44444444",
+            items or [("00000001", "33333333", 88)],
+            min_interval_s=0,
+        )
+        return write.execute(
+            plan,
+            request_for=lambda no, ans, score: _request(score),
+            transport=transport or (lambda req: (200, '{"status":true}')),
+            dry_run=False,
+            readback=lambda: rows if rows is not None else {
+                "00000001": write.ReadbackRow("00000001", 88.0, "已批", review_time="t")
+            },
+            sleep=lambda _: None,
+            log=lambda _: None,
+            state=state,
+        )
+
+    def test_confirmed_same_version_is_skipped_without_request(self):
+        tmp, state, version = self._ctx()
+        with tmp:
+            state.record("33333333", version, status=state_module.CONFIRMED, target_score=88)
+            sent = []
+
+            def transport(req):
+                sent.append(req)
+                return 200, '{"status":true}'
+
+            results = self._execute(state, transport=transport)
+            self.assertEqual(sent, [])
+            self.assertTrue(results[0].skipped)
+            self.assertFalse(results[0].confirmed)
+
+    def test_success_records_confirmed(self):
+        tmp, state, version = self._ctx()
+        with tmp:
+            results = self._execute(state)
+            self.assertTrue(results[0].confirmed)
+            rec = state.get("33333333", version)
+            self.assertEqual(rec.status, state_module.CONFIRMED)
+            self.assertEqual(rec.target_score, 88)
+
+    def test_business_failure_records_exception(self):
+        tmp, state, version = self._ctx()
+        with tmp:
+            self._execute(state, transport=lambda req: (200, '{"status":false,"msg":"no"}'))
+            self.assertEqual(state.get("33333333", version).status, state_module.EXCEPTION)
+
+    def test_version_change_with_written_old_record_aborts_batch(self):
+        tmp, state, version = self._ctx()
+        with tmp:
+            old = state_module.SubmissionVersion("1600000000000", "old-enc")
+            state.record("33333333", old, status=state_module.CONFIRMED, target_score=88)
+            # 请求里带的是新版本（夹具的 enc 与 old 不同），旧的已确认 ⇒ 整批中止。
+            sent = []
+
+            def transport(req):
+                sent.append(req)
+                return 200, '{"status":true}'
+
+            with self.assertRaises(write.BatchAborted) as ctx:
+                self._execute(state, transport=transport)
+            self.assertEqual(sent, [])
+            self.assertIn("版本变化", ctx.exception.reason)
+
+    def test_login_page_html_aborts_immediately(self):
+        tmp, state, version = self._ctx()
+        with tmp:
+            sent = []
+
+            def transport(req):
+                sent.append(req)
+                return 200, "<html>用户登录</html>"
+
+            with self.assertRaises(write.BatchAborted) as ctx:
+                self._execute(state, transport=transport)
+            self.assertEqual(len(sent), 1)
+            self.assertIn("会话失效", ctx.exception.reason)
+            self.assertEqual(state.get("33333333", version).status, state_module.EXCEPTION)
+
+    def test_empty_readback_aborts_batch(self):
+        tmp, state, version = self._ctx()
+        with tmp:
+            with self.assertRaises(write.BatchAborted) as ctx:
+                self._execute(state, rows={})
+            self.assertIn("整表缺行", ctx.exception.reason)
+
+    def test_dry_run_does_not_touch_state_file(self):
+        tmp, state, version = self._ctx()
+        with tmp:
+            write.execute(
+                write.plan_writes("44444444", [("00000001", "33333333", 88)],
+                                  min_interval_s=0),
+                request_for=lambda *a: _request(), dry_run=True,
+                log=lambda _: None, state=state,
+            )
+            self.assertFalse(state.path.exists())
 
 
 class GradeXlsxTests(unittest.TestCase):
