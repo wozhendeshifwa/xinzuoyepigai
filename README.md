@@ -1,6 +1,6 @@
 # 自动批改学习通作业
 
-取作答 → 视觉模型判分 → 逐人写分 → 回读对账。**当前只实现只读部分**，写分尚未实现。
+取作答 → 视觉模型判分 → 逐人写分 → 回读对账。只读链路已可跑通；**写分已实现但默认 dry-run，真实写入需用户明确授权**（见 [ADR-0005](docs/adr/0005-authorization-gate-for-real-writes.md)）。
 
 - 术语：[GLOSSARY.md](GLOSSARY.md)
 - 架构决策：[docs/adr/](docs/adr/)
@@ -45,9 +45,12 @@ Copy-Item config\config.local.example.json config.local.json
   "cpi": "…",
   "work_dir": "work.local",
   "model_name": "qwen3.8-max",
-  "model_api_key": ""
+  "model_api_key": "",
+  "egress_allowlist": []
 }
 ```
+
+`egress_allowlist` 是**外发白名单**：只有落在这些目录里的图片才允许发给外部模型，空数组表示一张都不发（默认，失败关闭）。显式添加目录只代表「允许这个目录里的图发出去」，不代表学生作答已获外发授权——真实作答能否外发仍须用户明确写出范围（见 [ADR-0006](docs/adr/0006-egress-allowlist.md)）。
 
 `config.local.json` 与 `work.local/` 都已在 `.gitignore` 里；**不要提交**。
 
@@ -132,6 +135,7 @@ python scripts\trial_grade.py <manifest.json> --no-grade   # 只渲染，不判�
 ## 隐私边界
 
 - 学生姓名、学号、作答、成绩只在本地处理，不进 git、不进议题。
+- 发给外部模型的图片默认**一张也发不出去**：`grading.call_model()` 先查 `egress_allowlist`，越界或没配就失败关闭（ADR-0006）。
 - 本仓库**不做**「去身份后外发」：裁掉页首姓名学号不构成去身份，手写作答仍属敏感个人信息。
   把作答发给外部模型必须由用户明确授权。
 - `bsk evaluate` 只用于只读数据抓取，不用于点击提交。
