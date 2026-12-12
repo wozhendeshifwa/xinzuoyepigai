@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,9 +50,10 @@ class GradeResult:
         return any(v == "低" for v in self.confidence.values())
 
 
-def build_prompt() -> str:
+def build_prompt(rb: rubric.Rubric | None = None) -> str:
+    scope = rb or rubric.DEFAULT
     lines = [PROMPT_HEADER]
-    for p in rubric.POINTS:
+    for p in scope.points:
         lines.append(f"- {p.id}（第 {p.question} 题，{p.score:g} 分）：{p.description}")
     return "\n".join(lines)
 
@@ -89,7 +91,7 @@ def ensure_egress_allowed(config: Config, images: Sequence[Path]) -> None:
 
 
 def call_model(config: Config, images: list[Path], *, timeout: int = 300,
-               temperature: float = 0) -> str:
+               temperature: float = 0, rb: rubric.Rubric | None = None) -> str:
     """一次独立调用。不复用对话，保证每次判分互不影响。"""
     ensure_egress_allowed(config, images)
     if not config.model_api_key:
@@ -101,7 +103,7 @@ def call_model(config: Config, images: list[Path], *, timeout: int = 300,
         resolved = Path(path).resolve()
         content.append({"type": "text", "text": f"第 {i} 页："})
         content.append(_image_block(resolved))
-    content.append({"type": "text", "text": build_prompt()})
+    content.append({"type": "text", "text": build_prompt(rb)})
 
     payload = {
         "model": config.model_name,
@@ -155,22 +157,25 @@ def parse_response(text: str) -> tuple[dict[str, str], dict[str, str], str]:
     return normalized, confidence, str(data.get("notes") or "")
 
 
-def grade_pages(config: Config, images: list[Path]) -> GradeResult:
+def grade_pages(config: Config, images: list[Path],
+                rb: rubric.Rubric | None = None) -> GradeResult:
     """判分一张或多张作答图。"""
-    return _grade_once(config, images, call_model)
+    return _grade_once(config, images, call_model, rb or rubric.DEFAULT)
 
 
 def _grade_once(config: Config, images: list[Path],
-                call: Callable[[Config, list[Path]], str]) -> GradeResult:
+                call: Callable[[Config, list[Path]], str],
+                rb: rubric.Rubric | None = None) -> GradeResult:
     """一次独立判分。``call`` 可注入，测试因此不联网、不需要凭据。"""
     text = call(config, images)
     points, confidence, notes = parse_response(text)
-    raw = rubric.raw_score(points)
+    scope = rb or rubric.DEFAULT
+    raw = scope.raw_score(points)
     return GradeResult(
         points=points,
         confidence=confidence,
         raw_total=raw,
-        final_score=rubric.map_to_target(raw),
+        final_score=scope.map_to_target(raw),
         notes=notes,
         model=config.model_name,
     )
@@ -207,6 +212,7 @@ REPEAT_REASON_ORDER: tuple[str, ...] = (
     "question_set_mismatch",
     "low_confidence",
     "point_disagreement",
+    "point_tie",
 )
 
 
@@ -239,7 +245,8 @@ class RepeatedGradeResult:
 
 def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
                    call: Callable[[Config, list[Path]], str] | None = None,
-                   retries: int = 1) -> RepeatedGradeResult:
+                   retries: int = 1,
+                   rb: rubric.Rubric | None = None) -> RepeatedGradeResult:
     """同一组作答图独立判分 N 次，按得分点判定是否可自动写分。
 
     判定口径照 ``docs/research/vision-experiment-2026-12-11.md`` §5，不得只看
@@ -252,7 +259,9 @@ def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
     """
     if runs < 1:
         raise ValueError(f"runs 必须 ≥ 1，收到 {runs}")
-    call = call or call_model
+    scope = rb or rubric.DEFAULT
+    if call is None:
+        call = lambda cfg, imgs: call_model(cfg, imgs, rb=scope)  # noqa: E731
 
     graded: list[GradeResult] = []
     failures: list[RunFailure] = []
@@ -261,7 +270,7 @@ def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
         while True:
             attempt += 1
             try:
-                graded.append(_grade_once(config, images, call))
+                graded.append(_grade_once(config, images, call, scope))
             except Exception as exc:  # noqa: BLE001 - 分类后统一进异常清单
                 transport = _is_transport_error(exc)
                 if transport and attempt <= retries:
@@ -280,8 +289,8 @@ def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
     if failures:
         found.add("unparseable_output")
 
-    expected_questions = {p.question for p in rubric.POINTS}
-    expected_points = [p.id for p in rubric.POINTS]
+    expected_questions = scope.questions
+    expected_points = [p.id for p in scope.points]
     for result in graded:
         if any(point_id not in result.points for point_id in expected_points):
             found.add("missing_points")
@@ -299,4 +308,107 @@ def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
         failures=failures,
         reasons=[reason for reason in REPEAT_REASON_ORDER if reason in found],
         disagreements=disagreements,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 稳定性口径 → 最终判分结论
+# --------------------------------------------------------------------------- #
+
+#: ``unanimous``：三轮逐点必须完全一致（初始口径，最保守）。
+#: ``majority``：逐点取多数，要求至少 2/3 一致；1-1-1 的三方分歧仍判不可写。
+CONSISTENCY_POLICIES = ("unanimous", "majority")
+
+
+@dataclass
+class Judgement:
+    """一次重复判分的最终结论：要写的分、以及为什么不能写。"""
+
+    points: dict[str, str]
+    confidence: dict[str, str]
+    raw_total: float
+    final_score: int
+    blocking: list[str]          # 非空 ⇒ 不可自动写分
+    minority: list[str]          # 多数口径下少数派得分点（写分后仍要留痕）
+
+    @property
+    def auto_writable(self) -> bool:
+        return not self.blocking
+
+
+def decide(outcome: RepeatedGradeResult, *, policy: str = "unanimous",
+           rb: rubric.Rubric | None = None) -> Judgement:
+    """把重复判分聚合成「写什么分 / 能不能写」。
+
+    ``majority`` 的意义：模型对个别得分点的档位有抖动，三次里两次一致通常说明
+    这个点判得稳；三方各说各话的 1-1-1 没有多数，照样不可写。分数由**多数派
+    得分点重新累加**得出，而不是照抄某一轮——否则写的分和留痕的得分点对不上。
+    """
+    if policy not in CONSISTENCY_POLICIES:
+        raise ValueError(f"未知一致性口径：{policy!r}")
+    scope = rb or rubric.DEFAULT
+    runs = list(outcome.runs)
+    blocking: list[str] = []
+
+    if policy == "unanimous" or not runs:
+        representative = outcome.representative
+        return Judgement(
+            points=dict(representative.points) if representative else {},
+            confidence=dict(representative.confidence) if representative else {},
+            raw_total=representative.raw_total if representative else 0.0,
+            final_score=outcome.final_score if outcome.final_score is not None else 0,
+            blocking=list(outcome.reasons),
+            minority=list(outcome.disagreements),
+        )
+
+    # 多数口径：缺轮次、漏得分点、题号集合不符这类「结构性问题」仍然不可写；
+    # 只有「逐点档位不一致」由多数派吸收。
+    if len(runs) < MIN_STABILITY_RUNS:
+        blocking.append("insufficient_runs")
+    if outcome.failures:
+        blocking.append("unparseable_output")
+    expected_points = [p.id for p in scope.points]
+    expected_questions = scope.questions
+    for run in runs:
+        if any(point_id not in run.points for point_id in expected_points):
+            blocking.append("missing_points")
+        if set(run.confidence) != expected_questions:
+            blocking.append("question_set_mismatch")
+
+    points: dict[str, str] = {}
+    minority: list[str] = []
+    ties: list[str] = []
+    for point in scope.points:
+        values = [run.points.get(point.id, "") for run in runs]
+        counts = Counter(values)
+        winner, count = counts.most_common(1)[0]
+        if count < 2:
+            ties.append(point.id)
+            continue
+        points[point.id] = winner
+        if len(counts) > 1:
+            minority.append(point.id)
+
+    confidence: dict[str, str] = {}
+    for question in sorted(scope.questions):
+        values = [run.confidence.get(question, "") for run in runs]
+        winner, _ = Counter(values).most_common(1)[0]
+        confidence[question] = winner
+
+    if ties:
+        blocking.append("point_tie")
+    # 把握度不参与「多数表决」：只要任意一轮说「低」，就说明这个点模型自己也不确定，
+    # 这种不确定性不该被另外两轮的「高」平均掉。
+    if any(value == "低" for run in runs for value in run.confidence.values()):
+        blocking.append("low_confidence")
+
+    raw_total = scope.raw_score(points) if not ties else 0.0
+    final_score = scope.map_to_target(raw_total) if not ties else 0
+    return Judgement(
+        points=points,
+        confidence=confidence,
+        raw_total=raw_total,
+        final_score=final_score,
+        blocking=[r for r in REPEAT_REASON_ORDER if r in set(blocking)] or blocking,
+        minority=minority,
     )

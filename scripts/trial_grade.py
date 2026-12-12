@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from xzp import config, grading, pdf, report  # noqa: E402
+from xzp import config, grading, pdf, report, rubric  # noqa: E402
 
 DEFAULT_RUNS = 3
 
@@ -137,7 +137,8 @@ def main(argv: list[str] | None = None) -> int:
         except grading.GradingError as exc:
             print(f"外发白名单拒绝，整轮停止：{exc}")
             return 2
-        outcome = grading.grade_repeated(cfg, page_paths, runs=runs)
+        scope = rubric.load(work_id)
+        outcome = grading.grade_repeated(cfg, page_paths, runs=runs, rb=scope)
         representative = outcome.representative
         if representative is None:
             exceptions.append(report.ExceptionEntry(

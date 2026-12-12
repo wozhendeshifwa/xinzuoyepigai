@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -51,11 +52,17 @@ def _run(args: list[str], *, timeout: int = 120) -> str:
         # bsk 会把错误对象打到 stdout；优先用它，比 stderr 更结构化。
         payload = _maybe_json(out) or _maybe_json(err)
         if isinstance(payload, dict):
-            raise BskError(
-                payload.get("message") or payload.get("hint") or f"bsk {args[0]} 失败",
-                code=payload.get("code"),
-                hint=payload.get("hint"),
-            )
+            # 动作类命令把细节埋在 action.error 里（例如「需要先 sync」），
+            # 顶层 message 经常是空的；两层都试，报错要能直接看出下一步。
+            detail = payload.get("action", {}).get("error", {}) if isinstance(
+                payload.get("action"), dict) else {}
+            message = (detail.get("message") or payload.get("message")
+                       or payload.get("hint") or f"bsk {args[0]} 失败")
+            if detail.get("code"):
+                message = f"{message}（{detail['code']}）"
+            raise BskError(message, code=detail.get("code") or payload.get("code"),
+                           hint=detail.get("data", {}).get("recovery")
+                           or payload.get("hint"))
         raise BskError(f"bsk {' '.join(args)} 退出码 {proc.returncode}: {err or out}")
     return out
 
@@ -120,9 +127,12 @@ def close_tab(session: Session, tab_id: int) -> None:
         pass
 
 
-def sync(session: Session, *, max_tokens: int = 4000) -> dict[str, Any]:
-    data = json.loads(_run(["sync", "--session", session.session_id, "--json",
-                            "--max-tokens", str(max_tokens)]))
+def sync(session: Session, *, max_tokens: int = 4000, tab_id: int | None = None) -> dict[str, Any]:
+    args = ["sync", "--session", session.session_id, "--json",
+            "--max-tokens", str(max_tokens)]
+    if tab_id is not None:
+        args += ["--tab-id", str(tab_id)]
+    data = json.loads(_run(args))
     if data.get("ctx"):
         session.context = data["ctx"]
     return data
@@ -163,6 +173,96 @@ def navigate(session: Session, url: str, *, timeout: int = 60) -> str:
     out = _run(["navigate", url, "--session", session.session_id,
                 "--observation", obs, "--json"], timeout=timeout)
     return json.loads(out).get("final_url") or url
+
+
+def step(session: Session, tab_id: int, action: str, params: dict[str, Any], *,
+         until_visible: str | None = None, wait_ms: int = 8000,
+         max_tokens: int = 800, timeout: int = 120,
+         observation: bool = False) -> dict[str, Any]:
+    """执行一个已决定好的动作并返回动作后的同步状态。
+
+    走 ``bsk step`` 而不是 ``bsk click/fill``：它把「动作 → 等就绪 → 同步」
+    包在一次调用里，省掉手工拿 observation 的时序问题。
+    """
+    args = ["step", "--session", session.session_id, "--tab-id", str(tab_id),
+            "--action", action, "--params", json.dumps(params, ensure_ascii=False),
+            "--json", "--wait-timeout-ms", str(wait_ms),
+            "--max-tokens", str(max_tokens)]
+    # 动作要求「最新一次 cooperate sync 的控制上下文」：先 sync，再把 ctx 带上，
+    # 否则平台侧会判 permission_denied（cooperation_sync_required）。键盘类动作
+    # 还要一次性 observation，但学习通页头轮播会让它立刻过期，所以默认不传，
+    # 改用「点一个中性元素」触发表单的 blur 处理（见 write_scores）。
+    synced = sync(session, max_tokens=200, tab_id=tab_id)
+    if session.context:
+        args += ["--context", session.context]
+    if observation and synced.get("observation_id"):
+        args += ["--observation", synced["observation_id"]]
+    if until_visible:
+        args += ["--until-visible", until_visible]
+    return json.loads(_run(args, timeout=timeout))
+
+
+def fill_field(session: Session, tab_id: int, selector: str, value: str,
+               *, retries: int = 1) -> dict[str, Any]:
+    return _with_retry(
+        lambda: step(session, tab_id, "fill", {"selector": selector, "value": value},
+                     max_tokens=200),
+        retries=retries)
+
+
+def press_key(session: Session, tab_id: int, key: str) -> dict[str, Any]:
+    return step(session, tab_id, "press", {"key": key}, max_tokens=200,
+                observation=True)
+
+
+def click_selector(session: Session, tab_id: int, selector: str, *,
+                   until_visible: str | None = None, retries: int = 1) -> dict[str, Any]:
+    return _with_retry(
+        lambda: step(session, tab_id, "click", {"selector": selector},
+                     until_visible=until_visible, max_tokens=600),
+        retries=retries)
+
+
+#: 页面重渲染导致的瞬时节点失效。重试一次通常就好；这不是「不明失败」，
+#: 所以对只读/幂等的动作可以重试，对提交不行（提交重试可能写两遍）。
+_TRANSIENT = ("Could not find node", "No node with given id", "Node is detached")
+
+
+def _with_retry(action, *, retries: int) -> dict[str, Any]:
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return action()
+        except BskError as exc:
+            if attempt > retries or not any(text in str(exc) for text in _TRANSIENT):
+                raise
+            time.sleep(1.0)
+
+
+def read_values(session: Session, tab_id: int, selector: str,
+                fields: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """按 ``bsk read`` 读 DOM 字段（不执行 JS）。
+
+    ``fields`` 形如 ``[{"key": "value", "read": "value"}]``；返回每项的 ``values``。
+    """
+    out = _run(["read", "--session", session.session_id, "--tab-id", str(tab_id),
+                "--selector", selector, "--fields-json", json.dumps(fields),
+                "--json"], timeout=60)
+    return json.loads(out).get("items", [])
+
+
+def wait_element(session: Session, tab_id: int, selector: str, *,
+                 state: str = "visible", timeout_ms: int = 15000) -> bool:
+    """等元素到达指定状态；超时返回 ``False``（不抛错，由调用方判处置）。"""
+    try:
+        _run(["wait-for-element", selector, "--session", session.session_id,
+              "--tab-id", str(tab_id), "--state", state,
+              "--timeout", f"{timeout_ms}ms", "--json"],
+             timeout=timeout_ms / 1000 + 30)
+        return True
+    except BskError:
+        return False
 
 
 def get_html_tab(session: Session, tab_id: int, out_path: Path) -> Path:

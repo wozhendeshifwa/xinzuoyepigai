@@ -1,0 +1,212 @@
+"""监听新提交并立刻批改：轮询待批清单 → 取数 → 判分 → 可写就写分 → 回读。
+
+按 ADR-0004 的形态：**人在场**运行，不装计划任务、不无人值守。进程被杀或机器
+休眠都不会丢进度：判分结果按作答落盘，写分结论落状态文件，重启后已确认的跳过。
+
+判定口径由 ``--consistency`` 决定（默认 2/3 多数，见 ``grading.decide``）。
+没有评分细则的作业会被跳过并在日志里说明——宁可不批，也不拿错的细则去打分。
+
+用法：
+    python scripts/watch.py [--interval 120] [--once] [--work-id 59281099]
+                            [--max-per-cycle 5] [--dry-run]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from xzp import browser, config, grading, lms, pdf, report, rubric, state  # noqa: E402
+
+import run_batch  # noqa: E402
+import write_scores  # noqa: E402
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="watch.py",
+        description="轮询新提交并立即批改（判分 + 可写则写分 + 回读）。",
+    )
+    parser.add_argument("--interval", type=float, default=120.0,
+                        help="两轮之间的间隔秒数，默认 120")
+    parser.add_argument("--once", action="store_true", help="只跑一轮就退出")
+    parser.add_argument("--work-id", action="append", default=[],
+                        help="只处理指定作业（可重复）；默认全部有细则的作业")
+    parser.add_argument("--max-per-cycle", type=int, default=5,
+                        help="每轮最多处理几份，默认 5（避免一轮跑几个小时）")
+    parser.add_argument("--consistency", choices=grading.CONSISTENCY_POLICIES,
+                        default="majority", help="写分门槛，默认 2/3 多数")
+    parser.add_argument("--runs", type=int, default=report.MIN_STABILITY_RUNS,
+                        help="每份重复判分次数，默认 3")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="只判分不写分（判分结果仍落盘）")
+    return parser
+
+
+def log(message: str) -> None:
+    print(f"[{datetime.now():%H:%M:%S}] {message}", flush=True)
+
+
+def ingest_one(cfg: config.Config, api: lms.Lms, work_id: str, answer_id: str,
+               row_status: str) -> dict:
+    """取一份作答：下载 PDF、渲染页。返回与 manifest 同形状的记录。"""
+    out_root = cfg.work_dir / "trial" / work_id
+    rec: dict = {"answer_id": answer_id, "work_id": work_id, "status": row_status}
+    attachments = api.get_answer_attachment(work_id, answer_id)
+    if not attachments:
+        rec.update(ok=False, reason="no_attachment")
+        return rec
+    att = attachments[0]
+    if not att.objectid:
+        rec.update(ok=False, reason="no_objectid")
+        return rec
+    try:
+        pdf_path = out_root / f"{answer_id}.pdf"
+        api.download_pdf(att.objectid, pdf_path)
+        pages = pdf.render_pages(pdf_path, out_root / f"{answer_id}_pages")
+    except Exception as exc:  # noqa: BLE001 - 单人失败不拖垮整轮
+        rec.update(ok=False, reason="attachment_unreadable", detail=str(exc)[:200])
+        return rec
+    rec.update(ok=True, objectid=att.objectid, pdf_bytes=pdf_path.stat().st_size,
+               pages=len(pages))
+    return rec
+
+
+def process_one(cfg: config.Config, api: lms.Lms, session: browser.Session,
+                work_id: str, answer_id: str, row_status: str, submit_time: str, *,
+                runs: int, consistency: str, dry_run: bool) -> str:
+    """处理一份：取数 → 判分 → （可写）写分 + 回读。返回一句结论。"""
+    out_root = cfg.work_dir / "trial" / work_id
+    batch = state.BatchState(cfg.work_dir, work_id)
+    rec = ingest_one(cfg, api, work_id, answer_id, row_status)
+    if not rec.get("ok"):
+        return f"取数失败：{rec.get('reason')}"
+
+    page_paths = sorted((out_root / f"{answer_id}_pages").glob("p*.png"))
+    rb = rubric.load(work_id)
+    grading.ensure_egress_allowed(cfg, page_paths)
+    outcome = grading.grade_repeated(cfg, page_paths, runs=runs, rb=rb)
+    judgement = grading.decide(outcome, policy=consistency, rb=rb)
+    payload = run_batch._outcome_payload(work_id, answer_id, len(page_paths),
+                                         outcome, runs, consistency, rb)
+    run_batch._save_cache(out_root, answer_id, payload)
+    if not judgement.auto_writable:
+        # 判不动的交人：落一条异常状态，下一轮不再重判同一份（ADR-0002）。
+        # 版本用提交时间占位：学生重交会改提交时间，届时这份会重新处理。
+        version = state.SubmissionVersion(upload_time_stamp=submit_time, upload_enc="")
+        batch.record(answer_id, version, status=state.EXCEPTION,
+                     note="判分不可写：" + ",".join(judgement.blocking),
+                     detail={"consistency": consistency,
+                             "reasons": judgement.blocking})
+        return f"判分完成但不可写：{','.join(judgement.blocking)}"
+    if dry_run:
+        return f"判分完成（dry-run，目标分 {judgement.final_score}）"
+
+    # 版本用提交时间（名单里的），不用批阅页里按渲染时刻生成的 uploadTimeStamp。
+    version = state.SubmissionVersion(upload_time_stamp=submit_time, upload_enc="")
+    if batch.should_skip(answer_id, version):
+        return "已确认写过，跳过"
+    verdict, detail = write_scores.write_one(session, cfg, work_id, answer_id,
+                                             judgement.final_score, dry_run=False)
+    if verdict == "confirmed":
+        batch.record(answer_id, version, status=state.CONFIRMED,
+                     target_score=judgement.final_score, note=detail,
+                     detail={"ui": True, "consistency": consistency})
+        return f"已写分 {judgement.final_score} 并回读一致"
+    batch.record(answer_id, version, status=state.EXCEPTION,
+                 target_score=judgement.final_score, note=detail,
+                 detail={"ui": True, "consistency": consistency})
+    return f"写分异常：{detail}"
+
+
+def pending_rows(api: lms.Lms, work_id: str) -> list[lms.SubmissionRow]:
+    """待批清单，新的提交排前面。"""
+    rows = [r for r in api.list_submissions(work_id) if r.has_submission]
+    rows.sort(key=lambda r: r.submit_time or "", reverse=True)
+    return rows
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = config.load_config()
+    browser.ensure_daemon()
+    targets = {str(work_id) for work_id in args.work_id}
+    log(f"开始监听：间隔 {args.interval:g}s，每轮最多 {args.max_per_cycle} 份，"
+        f"口径 {args.consistency}{'（dry-run）' if args.dry_run else ''}")
+
+    session = browser.session_start(agent_name="xzp-watch")
+    api = lms.Lms(cfg, session)
+    try:
+        api.prepare()
+        while True:
+            assignments = api.list_assignments_dom()
+            work = [a for a in assignments
+                    if a.unreviewed > 0 and (not targets or a.work_id in targets)]
+            unsupported = [a for a in work if a.work_id not in _supported_work_ids()]
+            if unsupported:
+                titles = "、".join(f"{a.title}({a.work_id})" for a in unsupported)
+                log(f"跳过没有评分细则的作业：{titles}")
+            work = [a for a in work if a.work_id in _supported_work_ids()]
+            if not work:
+                if args.once:
+                    log("没有待批的受支持作业。")
+                    return 0
+                time.sleep(args.interval)
+                continue
+
+            handled = 0
+            for assignment in work:
+                if handled >= args.max_per_cycle:
+                    break
+                for row in pending_rows(api, assignment.work_id):
+                    if handled >= args.max_per_cycle:
+                        break
+                    batch = state.BatchState(cfg.work_dir, assignment.work_id)
+                    version = state.SubmissionVersion(
+                        upload_time_stamp=row.submit_time or "", upload_enc="")
+                    stored = batch.stored(row.answer_id)
+                    # 已确认过的、或这一版已经判过并记为异常的，都不再重复处理；
+                    # 学生重交会改提交时间，届时自然重新排队。
+                    if stored is not None and (
+                            stored.confirmed or stored.version == version):
+                        continue
+                    try:
+                        result = process_one(
+                            cfg, api, session, assignment.work_id, row.answer_id,
+                            row.status, row.submit_time or "", runs=args.runs,
+                            consistency=args.consistency, dry_run=args.dry_run)
+                    except write_scores.LoginExpired as exc:
+                        log(f"会话失效，停止监听：{exc}")
+                        return 2
+                    except grading.GradingError as exc:
+                        log(f"{row.answer_id} 判分失败：{exc}")
+                        handled += 1
+                        continue
+                    log(f"{assignment.title} {row.answer_id}：{result}")
+                    handled += 1
+            if args.once:
+                return 0
+            time.sleep(args.interval)
+    finally:
+        try:
+            api.close()
+        except Exception:
+            pass
+        browser.session_stop(session.session_id)
+
+
+def _supported_work_ids() -> set[str]:
+    """当前有评分细则的作业（见 ``src/xzp/rubrics/`` 与内置细则）。"""
+    return rubric.supported()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

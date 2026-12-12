@@ -329,6 +329,82 @@ def parse_mark_list(html: str, work_id: str) -> list[SubmissionRow]:
     return rows
 
 
+@dataclass(frozen=True)
+class ReviewPageState:
+    """批阅页在服务端渲染出来的当场状态（只读解析，不含姓名学号）。
+
+    写分链路的用处有两处：写前判断这份是否已经批过、提交版本是否变了；写后
+    重新载入同一页，用 ``status`` 与 ``question_score`` 做回读对账。
+    """
+
+    status: str = ""            # 待批=3 左右，已批=4；空表示没解析到
+    question_score: str = ""    # 逐题分输入框的 value（未批为空串）
+    total_score: str = ""       # 总分输入框 tmpscore 的 value
+    mark_type: str = ""         # 0=按逐题分累加，1=总分被直接覆盖
+    question_rid: str = ""
+    upload_time_stamp: str = ""
+    upload_enc: str = ""
+
+
+def parse_review_state(html: str) -> ReviewPageState:
+    """从批阅页 HTML 解析当场状态。
+
+    只认静态属性，不执行页面脚本：写分与回读必须看到「服务端返回了什么」，
+    而不是「页面 JS 算出了什么」。
+    """
+    text = html or ""
+    if "save-review" not in text:
+        raise LmsError("页面里没有 save-review 表单，可能不是批阅页或会话已失效")
+    score_tag = re.search(r'<input[^>]*class="[^"]*questionScore[^"]*"[^>]*>', text)
+    rid = ""
+    score = ""
+    if score_tag:
+        tag = score_tag.group(0)
+        rid_m = re.search(r'\brid="(\d+)"', tag)
+        rid = rid_m.group(1) if rid_m else ""
+        value_m = re.search(r'\bvalue="([^"]*)"', tag)
+        score = value_m.group(1) if value_m else ""
+    return ReviewPageState(
+        status=_hidden_input_value(text, "status"),
+        question_score=score,
+        total_score=_hidden_input_value(text, "tmpscore"),
+        mark_type=_hidden_input_value(text, "markType"),
+        question_rid=rid,
+        upload_time_stamp=_hidden_input_value(text, "uploadTimeStamp"),
+        upload_enc=_hidden_input_value(text, "uploadEnc"),
+    )
+
+
+def _hidden_input_value(html: str, elem_id: str) -> str:
+    """取 ``id=<elem_id>`` 的 input 的 value 属性；找不到返回空串。"""
+    m = re.search(rf'<input[^>]*\bid="{re.escape(elem_id)}"[^>]*>', html)
+    if not m:
+        return ""
+    value_m = re.search(r'\bvalue="([^"]*)"', m.group(0))
+    return value_m.group(1) if value_m else ""
+
+
+_COUNTS = re.compile(r"(\d+)\s*Unreview", re.I)
+_SUBMITTED = re.compile(r"(\d+)\s*submitted", re.I)
+_UNSUBMITTED = re.compile(r"(\d+)\s*unsubmitted", re.I)
+
+
+def _counts_from_text(title: str, item_texts: list[str]) -> tuple[int, int, int]:
+    """从列表项文字里取 (已交, 待批, 未交)。
+
+    找到含该标题的列表项再取数：作业之间的计数挨着，不能只取页面第一组。
+    """
+    for text in item_texts:
+        if title and title in text:
+            unreviewed = _COUNTS.search(text)
+            submitted = _SUBMITTED.search(text)
+            unsubmitted = _UNSUBMITTED.search(text)
+            return (int(submitted.group(1)) if submitted else 0,
+                    int(unreviewed.group(1)) if unreviewed else 0,
+                    int(unsubmitted.group(1)) if unsubmitted else 0)
+    return (0, 0, 0)
+
+
 def parse_status_json(payload: str) -> dict[str, Any]:
     """解析 ``ananas/status`` 的返回。"""
     data = json.loads(payload)
@@ -394,6 +470,42 @@ class Lms:
     def list_submissions(self, work_id: str, size: int = 200) -> list[SubmissionRow]:
         url = self.config.mark_list_url.format(work_id=work_id, size=size)
         return parse_mark_list(self._page_html(url), work_id)
+
+    def list_assignments_dom(self) -> list[Assignment]:
+        """用 DOM 读取作业列表（真实页面由脚本渲染，静态 HTML 里没有列表）。
+
+        作业的 ``workId`` 只出现在标题的 ``onclick="viewWork(enc, workId, clazzid)"``
+        里；计数在同一个 ``li`` 的可见文字里。两样都按位置对齐，标题做键。
+        """
+        tab = browser.open_tab(self.session, self.config.work_list_url)
+        try:
+            if not browser.wait_element(self.session, tab, '[onclick*="viewWork"]',
+                                        timeout_ms=25000):
+                raise LmsError("作业列表没有渲染出任何作业（可能会话失效或页面改版）")
+            titles = browser.read_values(
+                self.session, tab, '[onclick*="viewWork"]',
+                [{"key": "onclick", "read": "attribute", "attribute": "onclick"},
+                 {"key": "text", "read": "text"}])
+            items = browser.read_values(self.session, tab, "li",
+                                        [{"key": "text", "read": "text"}])
+        finally:
+            browser.close_tab(self.session, tab)
+
+        rows: list[Assignment] = []
+        for entry in titles:
+            onclick = (entry.get("values") or {}).get("onclick") or ""
+            title = _clean((entry.get("values") or {}).get("text") or "")
+            args = re.findall(r"'([^']*)'", onclick)
+            if len(args) < 2 or not title:
+                continue
+            work_id = args[1]
+            counts = _counts_from_text(title, [e.get("values", {}).get("text", "")
+                                               for e in items])
+            rows.append(Assignment(
+                title=title, work_id=work_id,
+                submitted=counts[0], unreviewed=counts[1], unsubmitted=counts[2],
+                mark_href="", db_id=""))
+        return rows
 
     def get_answer_attachment(self, work_id: str, answer_id: str) -> list[Attachment]:
         url = self.config.review_work_url.format(work_id=work_id, answer_id=answer_id)

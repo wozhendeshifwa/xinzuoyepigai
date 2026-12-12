@@ -25,6 +25,7 @@ REASON_GUIDE: dict[str, str] = {
     "possible_missing_page": "页数明显少于题目量，疑似漏页。人工核对是否需要打回。",
     "low_confidence": "模型对某题把握为「低」。人工判这份。",
     "point_disagreement": "三次重复判分的得分点档位不一致。人工判这份。",
+    "point_tie": "某个得分点三次判分各不相同（1-1-1），没有多数可用。人工判这份。",
     "missing_points": "某一轮漏了得分点，逐点比较不成立。重跑；仍漏则人工。",
     "question_set_mismatch": "某一轮题号集合与其他轮不同，说明读题不稳定。人工判这份。",
     "insufficient_runs": "只判了一次，不构成稳定性证据。要自动写分须至少三次重复判分。",
@@ -32,6 +33,9 @@ REASON_GUIDE: dict[str, str] = {
     "score_out_of_range": "算出的分越界。检查评分细则或模型输出。",
     "no_submission_content": "整份空白。不写分。",
     "off_topic": "与五题考点零对应。不写分。",
+    "write_failed": "写分请求没走通（页面动作失败、总分未随逐题分更新）。去平台看这份是否已批，人工补写。",
+    "readback_mismatch": "提交后回读与目标分不一致。去平台核对该份得分，必要时人工改分；不要自动重写。",
+    "session_expired": "登录态失效。重新登录教师账号后重跑；已确认的不会重写。",
 }
 
 #: 稳定性判定最少轮次；与研究文件的「三次重复调用」口径一致。

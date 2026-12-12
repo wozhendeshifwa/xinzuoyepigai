@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
 FULL_MARK = 100
 
@@ -77,37 +79,38 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def map_to_target(raw_total: float) -> int:
-    """原始得分（0–100）→ 目标分区间分数（整数 0–100）。
+def map_to_target(raw_total: float, full_mark: float = FULL_MARK) -> int:
+    """原始得分（0–``full_mark``）→ 目标分区间分数（整数 0–100）。
 
     分段函数，只取决于作答质量：
 
         若 r < 0.30 : S = clamp(floor(75 * r / 0.30), 0, 74)
         否则        : S = clamp(round(75 + 23 * (r - 0.30) / 0.70), 75, 98)
 
-    其中 ``r = raw_total / 100``。r=0.30 → 75，r=1.00 → 98，在 r=0.30 处连续。
+    其中 ``r = raw_total / full_mark``。r=0.30 → 75，r=1.00 → 98，在 r=0.30 处连续。
     **不引入任何班级统计量**，因此不可能为凑均分而调分。
     """
     import math
 
-    r = _clamp(float(raw_total) / FULL_MARK, 0.0, 1.0)
+    r = _clamp(float(raw_total) / float(full_mark), 0.0, 1.0)
     if r < R_THRESHOLD:
         return int(_clamp(math.floor(BAND_LOW * r / R_THRESHOLD), 0, BAND_LOW - 1))
     return int(_clamp(round(BAND_LOW + (BAND_HIGH - BAND_LOW) * (r - R_THRESHOLD)
                             / (1.0 - R_THRESHOLD)), BAND_LOW, BAND_HIGH))
 
 
-def raw_score(grades: dict[str, str]) -> float:
+def raw_score(grades: dict[str, str], points: tuple[Point, ...] = POINTS) -> float:
     """按得分点三档映射累加原始总分。
 
-    ``grades`` 的键必须是 :data:`POINTS` 里的 id；缺项按「错误或缺失」计 0，
-    这样模型漏输出某个得分点时是扣分而不是抛错。未知键直接报错，避免打分点串位。
+    ``grades`` 的键必须是得分点里的 id；缺项按「错误或缺失」计 0，这样模型漏输出
+    某个得分点时是扣分而不是抛错。未知键直接报错，避免打分点串位。
     """
-    unknown = sorted(set(grades) - set(POINT_INDEX))
+    index = {p.id for p in points}
+    unknown = sorted(set(grades) - index)
     if unknown:
         raise ValueError(f"未知得分点：{', '.join(unknown)}")
     total = 0.0
-    for point in POINTS:
+    for point in points:
         grade = grades.get(point.id, GRADE_NONE)
         if grade not in _GRADE_RATIO:
             raise ValueError(f"得分点 {point.id} 的档位非法：{grade!r}")
@@ -118,3 +121,76 @@ def raw_score(grades: dict[str, str]) -> float:
 def score_submission(grades: dict[str, str]) -> int:
     """得分点档位 → 平台要写的最终整数分。"""
     return map_to_target(raw_score(grades))
+
+
+# --------------------------------------------------------------------------- #
+# 按作业取评分细则
+# --------------------------------------------------------------------------- #
+
+SCOPE_DIR = Path(__file__).resolve().parent / "rubrics"
+
+
+class RubricNotFound(RuntimeError):
+    """这次作业还没有评分细则。宁可不判，也不拿别的细则去打分。"""
+
+
+@dataclass(frozen=True)
+class Rubric:
+    """一次作业的评分细则：得分点集合、满分、以及分数映射。"""
+
+    work_id: str
+    title: str
+    points: tuple[Point, ...]
+    full_mark: float = FULL_MARK
+
+    @property
+    def questions(self) -> set[str]:
+        return {p.question for p in self.points}
+
+    def raw_score(self, grades: dict[str, str]) -> float:
+        return raw_score(grades, self.points)
+
+    def map_to_target(self, raw_total: float) -> int:
+        return map_to_target(raw_total, self.full_mark)
+
+    def score(self, grades: dict[str, str]) -> int:
+        return self.map_to_target(self.raw_score(grades))
+
+
+def _builtin_default() -> Rubric:
+    return Rubric(work_id="59281099", title="第5章第2次作业", points=POINTS,
+                  full_mark=FULL_MARK)
+
+
+#: 内置细则：第5章第2次作业（手写作答、29 个得分点）。
+DEFAULT = _builtin_default()
+
+
+def load(work_id: str | None) -> Rubric:
+    """取某次作业的细则。
+
+    细则以 JSON 落 ``src/xzp/rubrics/<workId>.json``；没有就抛
+    :class:`RubricNotFound`——用别的作业的细则打分，比不判危险得多。
+    """
+    if not work_id or str(work_id) == DEFAULT.work_id:
+        return DEFAULT
+    path = SCOPE_DIR / f"{work_id}.json"
+    if not path.exists():
+        raise RubricNotFound(f"作业 {work_id} 还没有评分细则：{path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    points = tuple(
+        Point(str(item["id"]), str(item["question"]), str(item["description"]),
+              float(item["score"]))
+        for item in data["points"]
+    )
+    return Rubric(work_id=str(data.get("work_id") or work_id),
+                  title=str(data.get("title") or ""), points=points,
+                  full_mark=float(data.get("full_score") or FULL_MARK))
+
+
+def supported() -> set[str]:
+    """当前有细则的作业 id（内置的一份 + 目录里的 JSON）。"""
+    ids = {DEFAULT.work_id}
+    if SCOPE_DIR.exists():
+        ids |= {path.stem for path in SCOPE_DIR.glob("*.json")}
+    return ids
