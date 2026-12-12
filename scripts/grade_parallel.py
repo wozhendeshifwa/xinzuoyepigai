@@ -63,8 +63,7 @@ def grade_one(cfg: config.Config, work_id: str, job: dict, *, runs: int) -> str:
     rb = rubric.load(work_id)
     grading.ensure_egress_allowed(cfg, pages)
     try:
-        outcome = grading.grade_repeated(cfg, pages, runs=runs, rb=rb, models=MODELS,
-                                         tiebreak_on_tie=False)
+        outcome = grading.grade_repeated(cfg, pages, runs=runs, rb=rb, models=MODELS)
     except grading.GradingError as exc:
         return f"{answer_id} 判分失败：{exc}"
     payload = run_batch._outcome_payload(work_id, answer_id, len(pages), outcome,

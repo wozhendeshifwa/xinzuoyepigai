@@ -319,8 +319,7 @@ def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
                    call: Callable[[Config, list[Path]], str] | None = None,
                    retries: int = 1,
                    rb: rubric.Rubric | None = None,
-                   models: Sequence[str] | None = None,
-                   tiebreak_on_tie: bool = True) -> RepeatedGradeResult:
+                   models: Sequence[str] | None = None) -> RepeatedGradeResult:
     """同一组作答图独立判分 N 次，按得分点判定是否可自动写分。
 
     判定口径照 ``docs/research/vision-experiment-2026-12-11.md`` §5，不得只看
@@ -337,7 +336,7 @@ def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
     graded: list[GradeResult] = []
     failures: list[RunFailure] = []
     for run_index in range(1, runs + 1):
-        # 第 i 轮用第 i 个模型：两轮分别由不同模型独立判，一致才算稳。
+        # 第 i 轮用第 i 个模型（默认两轮同一模型）；分数差与权威轮由 decide 处理。
         model_name = models[run_index - 1] if models and run_index <= len(models) else None
         run_call = call or (lambda cfg, imgs, name=model_name:  # noqa: E731
                             call_model(cfg, imgs, rb=scope, model=name))
@@ -382,19 +381,6 @@ def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
         return found, list(found_disagreements)
 
     found, disagreements = _reasons()
-
-    # 两轮出现逐点分歧时补一轮：1-1 取不到多数，加一轮就有 2/3 的依据了。
-    # 只在「本来会作废」的份上多打一次，不影响两轮就一致的多数份。
-    if tiebreak_on_tie and "point_disagreement" in found and len(graded) < 3:
-        model_name = models[-1] if models else None
-        extra_call = call or (lambda cfg, imgs, name=model_name:  # noqa: E731
-                              call_model(cfg, imgs, rb=scope, model=name))
-        try:
-            graded.append(_grade_once(config, images, extra_call, scope))
-        except Exception as exc:  # noqa: BLE001 - 补一轮失败就按原结论作废
-            failures.append(RunFailure(run=len(graded) + 1, attempt=1,
-                                       kind="output", error=f"{type(exc).__name__}: {exc}"))
-        found, disagreements = _reasons()
 
     return RepeatedGradeResult(
         runs=graded,

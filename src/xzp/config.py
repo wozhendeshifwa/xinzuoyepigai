@@ -30,7 +30,7 @@ class Config:
     work_dir: Path
     browser_instance: str | None = None
     model_base_url: str = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-    model_name: str = "qwen3.8-max"
+    model_name: str = "qwen3.7-plus"
     model_api_key: str | None = None
     # 外发白名单：只有落在这些目录里的图片才允许发给外部模型。空 = 一张都不发。
     # 这是「失败关闭」的防误发闸门，不是数据分类器：目录里的东西仍可能是学生作答，

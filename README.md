@@ -44,7 +44,7 @@ Copy-Item config\config.local.example.json config.local.json
   "clazz_id": "…",
   "cpi": "…",
   "work_dir": "work.local",
-  "model_name": "qwen3.8-max",
+  "model_name": "qwen3.7-plus",
   "model_api_key": "",
   "egress_allowlist": []
 }
@@ -127,9 +127,16 @@ python scripts\trial_grade.py <manifest.json> --no-grade   # 只渲染，不判�
 `trial_grade.py` 默认会调用视觉模型；**对真实学生作答运行前必须已有外发授权**，
 未获授权时用 `--no-grade`。两者都不写平台，产出落在 `work_dir/`（已 gitignore）。
 
-`trial_grade.py` 默认对每份作答独立判分 3 次（`--runs N` 可调），按 **29 个得分点**判一致性：
-任一点档位翻转即 `auto_writable=False`，**最终分相同不能放行**（实测 95.5/98.0/98.0 三次都映射到 97，但 `S22.3` 有一次翻转）。
-单次运行（`--runs 1`）明确标注「不构成稳定性证据」。
+`trial_grade.py` 默认对每份作答判 **2 轮**（`--runs N` 可调，轮次下限见
+`report.MIN_STABILITY_RUNS`），口径是 **`two_round_avg`**（ADR-0007）：
+
+- 两轮最终分差 **≤ 5 分取平均**；
+- 分差 **> 5 分时以权威模型 `qwen3.7-plus` 那一轮为准**；
+- 逐点档位不一致**不再阻止写分**，只作为 `minority` 留痕；仍然阻止写分的只有结构性问题
+  （轮次不足、漏得分点、输出不可解析）。
+
+`unanimous`（逐点全一致）与 `majority`（2/3 多数，逐点重算分数）保留为更严格的备选口径，
+`--consistency` 可切换；两者都要求 3 轮才有意义。
 
 报告与异常清单由 `src/xzp/report.py` 生成：报告只含平台 `answerId`、分数与把握度，
 不含姓名学号；异常清单逐条给出「要去平台做什么」。按 ADR-0003，清单落
