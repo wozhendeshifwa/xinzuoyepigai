@@ -222,11 +222,31 @@ def step(session: Session, tab_id: int, action: str, params: dict[str, Any], *,
     return json.loads(_run(args, timeout=timeout))
 
 
+def _step_with_resync(session: Session, tab_id: int, action: str,
+                     params: dict[str, Any], *, until_visible: str | None = None,
+                     max_tokens: int = 200) -> dict[str, Any]:
+    """动作前先保证观测是最新的。
+
+    学习通的批阅页在填分后会异步重渲染，这时拿着旧观测去点会得到
+    ``permission_denied: ... synchronize before clicking``——动作根本没执行，
+    属于可安全重来的前置拒绝。这里遇到就 ``sync`` 一次再重试，别的错误照旧抛出。
+    """
+    try:
+        return step(session, tab_id, action, params, until_visible=until_visible,
+                    max_tokens=max_tokens)
+    except BskError as exc:
+        if "synchronize" not in str(exc):
+            raise
+        sync(session, tab_id=tab_id)
+        return step(session, tab_id, action, params, until_visible=until_visible,
+                    max_tokens=max_tokens)
+
+
 def fill_field(session: Session, tab_id: int, selector: str, value: str,
                *, retries: int = 1) -> dict[str, Any]:
     return _with_retry(
-        lambda: step(session, tab_id, "fill", {"selector": selector, "value": value},
-                     max_tokens=200),
+        lambda: _step_with_resync(session, tab_id, "fill",
+                                  {"selector": selector, "value": value}),
         retries=retries)
 
 
@@ -238,8 +258,8 @@ def press_key(session: Session, tab_id: int, key: str) -> dict[str, Any]:
 def click_selector(session: Session, tab_id: int, selector: str, *,
                    until_visible: str | None = None, retries: int = 1) -> dict[str, Any]:
     return _with_retry(
-        lambda: step(session, tab_id, "click", {"selector": selector},
-                     until_visible=until_visible, max_tokens=600),
+        lambda: _step_with_resync(session, tab_id, "click", {"selector": selector},
+                                  until_visible=until_visible, max_tokens=600),
         retries=retries)
 
 
