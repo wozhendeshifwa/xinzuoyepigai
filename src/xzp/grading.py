@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import base64
+import io
+import time
+import urllib.error
 import json
 import re
 from collections import Counter
@@ -59,10 +62,36 @@ def build_prompt(rb: rubric.Rubric | None = None) -> str:
     return "\n".join(lines)
 
 
-def _image_block(path: Path) -> dict[str, Any]:
-    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+#: 外发图片的最长边与 JPEG 质量。学生用手机拍/大屏截图时单页能到 17MB，
+#: 九页的 base64 请求几十 MB，连接会被上游直接重置（实测 ConnectionResetError）。
+#: 压到 1400px、q80 后单页约 150–250KB，手写体仍然看得清。
+MAX_IMAGE_SIDE = 1400
+JPEG_QUALITY = 80
+
+
+def _shrink(path: Path) -> tuple[bytes, str]:
+    """把一页压成适合外发的 JPEG；已经够小的图原样发，不重复编码。"""
+    raw = path.read_bytes()
     suffix = path.suffix.lower().lstrip(".")
     mime = "jpeg" if suffix in {"jpg", "jpeg"} else suffix
+    from PIL import Image
+
+    with Image.open(path) as im:
+        if len(raw) <= 400 * 1024 and max(im.size) <= MAX_IMAGE_SIDE:
+            return raw, mime
+        im = im.convert("RGB")
+        scale = min(1.0, MAX_IMAGE_SIDE / max(im.size))
+        if scale < 1.0:
+            im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))),
+                           Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+    return buf.getvalue(), "jpeg"
+
+
+def _image_block(path: Path) -> dict[str, Any]:
+    data, mime = _shrink(path)
+    b64 = base64.b64encode(data).decode("ascii")
     return {"type": "image_url", "image_url": {"url": f"data:image/{mime};base64,{b64}"}}
 
 
@@ -92,7 +121,8 @@ def ensure_egress_allowed(config: Config, images: Sequence[Path]) -> None:
 
 
 def call_model(config: Config, images: list[Path], *, timeout: int = 300,
-               temperature: float = 0, rb: rubric.Rubric | None = None) -> str:
+               temperature: float = 0, rb: rubric.Rubric | None = None,
+               model: str | None = None) -> str:
     """一次独立调用。不复用对话，保证每次判分互不影响。"""
     ensure_egress_allowed(config, images)
     if not config.model_api_key:
@@ -107,7 +137,7 @@ def call_model(config: Config, images: list[Path], *, timeout: int = 300,
     content.append({"type": "text", "text": build_prompt(rb)})
 
     payload = {
-        "model": config.model_name,
+        "model": model or config.model_name,
         "messages": [{"role": "user", "content": content}],
         "max_tokens": 4000,
         "temperature": temperature,
@@ -120,10 +150,20 @@ def call_model(config: Config, images: list[Path], *, timeout: int = 300,
             "Content-Type": "application/json",
         },
     )
-    with request.urlopen(req, timeout=timeout) as resp:
-        if resp.status != 200:
-            raise GradingError(f"模型调用 HTTP {resp.status}")
-        data = json.loads(resp.read().decode("utf-8", "ignore"))
+    data = None
+    for attempt in range(3):
+        try:
+            with request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise GradingError(f"模型调用 HTTP {resp.status}")
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+            break
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            # 只重试「没拿到响应」的调用：已拿到 JSON 的绝不重发。
+            if attempt == 2:
+                raise GradingError(f"模型接口连接失败：{exc}") from exc
+            time.sleep(5 * (attempt + 1))
+    assert data is not None
     try:
         return (data["choices"][0]["message"].get("content") or "").strip()
     except (KeyError, IndexError) as exc:
@@ -179,14 +219,20 @@ def parse_response(text: str) -> tuple[dict[str, str], dict[str, str], str]:
         if grade not in (rubric.GRADE_FULL, rubric.GRADE_PARTIAL, rubric.GRADE_NONE):
             raise GradingError(f"得分点 {key} 的档位非法：{value!r}")
         normalized[key] = grade
-    confidence = {str(k): str(v) for k, v in (data.get("confidence") or {}).items()}
+    raw_confidence = data.get("confidence")
+    confidence = ({str(k): str(v) for k, v in raw_confidence.items()}
+                  if isinstance(raw_confidence, dict) else {})
     return normalized, confidence, str(data.get("notes") or "")
 
 
 def grade_pages(config: Config, images: list[Path],
                 rb: rubric.Rubric | None = None) -> GradeResult:
-    """判分一张或多张作答图。"""
-    return _grade_once(config, images, call_model, rb or rubric.DEFAULT)
+    """判分一张或多张作答图（单轮）。"""
+    scope = rb or rubric.DEFAULT
+    # 细则必须进到 prompt 里：``_grade_once`` 只负责对照打分，
+    # call 不带上 rb 的话模型收到的是内置默认细则（S 编号），整份解析必然对不上。
+    return _grade_once(config, images,
+                       lambda cfg, imgs: call_model(cfg, imgs, rb=scope), scope)
 
 
 def _grade_once(config: Config, images: list[Path],
@@ -272,7 +318,9 @@ class RepeatedGradeResult:
 def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
                    call: Callable[[Config, list[Path]], str] | None = None,
                    retries: int = 1,
-                   rb: rubric.Rubric | None = None) -> RepeatedGradeResult:
+                   rb: rubric.Rubric | None = None,
+                   models: Sequence[str] | None = None,
+                   tiebreak_on_tie: bool = True) -> RepeatedGradeResult:
     """同一组作答图独立判分 N 次，按得分点判定是否可自动写分。
 
     判定口径照 ``docs/research/vision-experiment-2026-12-11.md`` §5，不得只看
@@ -286,17 +334,18 @@ def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
     if runs < 1:
         raise ValueError(f"runs 必须 ≥ 1，收到 {runs}")
     scope = rb or rubric.DEFAULT
-    if call is None:
-        call = lambda cfg, imgs: call_model(cfg, imgs, rb=scope)  # noqa: E731
-
     graded: list[GradeResult] = []
     failures: list[RunFailure] = []
     for run_index in range(1, runs + 1):
+        # 第 i 轮用第 i 个模型：两轮分别由不同模型独立判，一致才算稳。
+        model_name = models[run_index - 1] if models and run_index <= len(models) else None
+        run_call = call or (lambda cfg, imgs, name=model_name:  # noqa: E731
+                            call_model(cfg, imgs, rb=scope, model=name))
         attempt = 0
         while True:
             attempt += 1
             try:
-                graded.append(_grade_once(config, images, call, scope))
+                graded.append(_grade_once(config, images, run_call, scope))
             except Exception as exc:  # noqa: BLE001 - 分类后统一进异常清单
                 transport = _is_transport_error(exc)
                 if transport and attempt <= retries:
@@ -309,25 +358,40 @@ def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
                 break
             break
 
-    found: set[str] = set()
-    if runs < MIN_STABILITY_RUNS:
-        found.add("insufficient_runs")
-    if failures:
-        found.add("unparseable_output")
+    def _reasons() -> tuple[set[str], list]:
+        found: set[str] = set()
+        if len(graded) < MIN_STABILITY_RUNS:
+            found.add("insufficient_runs")
+        if failures:
+            found.add("unparseable_output")
+        expected_questions = scope.questions
+        expected_points = [p.id for p in scope.points]
+        for result in graded:
+            if any(point_id not in result.points for point_id in expected_points):
+                found.add("missing_points")
+            if set(result.confidence) != expected_questions:
+                found.add("question_set_mismatch")
+            if result.low_confidence:
+                found.add("low_confidence")
+        found_disagreements = report.find_point_disagreements([r.points for r in graded])
+        if found_disagreements and "missing_points" not in found:
+            found.add("point_disagreement")
+        return found, list(found_disagreements)
 
-    expected_questions = scope.questions
-    expected_points = [p.id for p in scope.points]
-    for result in graded:
-        if any(point_id not in result.points for point_id in expected_points):
-            found.add("missing_points")
-        if set(result.confidence) != expected_questions:
-            found.add("question_set_mismatch")
-        if result.low_confidence:
-            found.add("low_confidence")
+    found, disagreements = _reasons()
 
-    disagreements = report.find_point_disagreements([r.points for r in graded])
-    if disagreements and "missing_points" not in found:
-        found.add("point_disagreement")
+    # 两轮出现逐点分歧时补一轮：1-1 取不到多数，加一轮就有 2/3 的依据了。
+    # 只在「本来会作废」的份上多打一次，不影响两轮就一致的多数份。
+    if tiebreak_on_tie and "point_disagreement" in found and len(graded) < 3:
+        model_name = models[-1] if models else None
+        extra_call = call or (lambda cfg, imgs, name=model_name:  # noqa: E731
+                              call_model(cfg, imgs, rb=scope, model=name))
+        try:
+            graded.append(_grade_once(config, images, extra_call, scope))
+        except Exception as exc:  # noqa: BLE001 - 补一轮失败就按原结论作废
+            failures.append(RunFailure(run=len(graded) + 1, attempt=1,
+                                       kind="output", error=f"{type(exc).__name__}: {exc}"))
+        found, disagreements = _reasons()
 
     return RepeatedGradeResult(
         runs=graded,

@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from xzp import config, grading, pdf, report, rubric  # noqa: E402
 
-DEFAULT_RUNS = 3
+DEFAULT_RUNS = report.MIN_STABILITY_RUNS
 
 
 def build_parser() -> argparse.ArgumentParser:

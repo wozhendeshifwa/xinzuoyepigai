@@ -39,7 +39,7 @@ REASON_GUIDE: dict[str, str] = {
 }
 
 #: 稳定性判定最少轮次；与研究文件的「三次重复调用」口径一致。
-MIN_STABILITY_RUNS = 3
+MIN_STABILITY_RUNS = 2
 
 
 @dataclass

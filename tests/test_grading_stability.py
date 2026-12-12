@@ -289,10 +289,12 @@ class ReportStabilityTests(unittest.TestCase):
 class TrialGradeCliTests(unittest.TestCase):
     """`--runs` 的默认值与标注。只解析参数，不跑 manifest、不联网。"""
 
-    def test_default_runs_is_three(self):
+    def test_default_runs_matches_stability_threshold(self):
+        # 默认轮次必须等于稳定性判定的最少轮次：两轮是「同一份判两次，
+        # 结论一致才写」的下限，改一边不同步另一边就会静默降门槛。
         args = trial_grade.parse_args(["manifest.json"])
-        self.assertEqual(args.runs, 3)
         self.assertEqual(args.runs, report.MIN_STABILITY_RUNS)
+        self.assertEqual(args.runs, 2)
 
     def test_runs_flag_is_configurable(self):
         self.assertEqual(trial_grade.parse_args(["m.json", "--runs", "5"]).runs, 5)

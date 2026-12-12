@@ -55,12 +55,15 @@ def pending_jobs(cfg: config.Config, work_id: str) -> list[dict]:
     return jobs
 
 
+MODELS: list[str] = []
+
+
 def grade_one(cfg: config.Config, work_id: str, job: dict, *, runs: int) -> str:
     answer_id, pages, out_root = job["answer_id"], job["pages"], job["out_root"]
     rb = rubric.load(work_id)
     grading.ensure_egress_allowed(cfg, pages)
     try:
-        outcome = grading.grade_repeated(cfg, pages, runs=runs, rb=rb)
+        outcome = grading.grade_repeated(cfg, pages, runs=runs, rb=rb, models=MODELS)
     except grading.GradingError as exc:
         return f"{answer_id} 判分失败：{exc}"
     payload = run_batch._outcome_payload(work_id, answer_id, len(pages), outcome,
@@ -74,11 +77,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="并行判分（只打模型）")
     parser.add_argument("work_id", nargs="+", help="作业 id，可给多个")
     parser.add_argument("--workers", type=int, default=6, help="并发份数，默认 6")
-    parser.add_argument("--runs", type=int, default=3, help="每份判分轮数，默认 3")
+    parser.add_argument("--runs", type=int, default=2, help="每份判分轮数，默认 2")
+    parser.add_argument("--models", default="qwen3.7-plus",
+                        help="每轮用哪个模型，逗号分隔；第 i 轮用第 i 个（默认两轮都用 qwen3.7-plus）")
     parser.add_argument("--limit", type=int, default=0, help="每个作业最多处理几份（0=全部）")
     args = parser.parse_args(argv)
 
     cfg = config.load_config()
+    global MODELS
+    MODELS = [m.strip() for m in args.models.split(",") if m.strip()]
+    _say(f"模型：{MODELS}，每份 {args.runs} 轮")
     jobs: list[tuple[str, dict]] = []
     for work_id in args.work_id:
         jobs_for_work = pending_jobs(cfg, str(work_id))
