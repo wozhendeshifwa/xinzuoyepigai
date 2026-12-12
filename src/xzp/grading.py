@@ -63,15 +63,44 @@ def _image_block(path: Path) -> dict[str, Any]:
     return {"type": "image_url", "image_url": {"url": f"data:image/{mime};base64,{b64}"}}
 
 
+def ensure_egress_allowed(config: Config, images: Sequence[Path]) -> None:
+    """外发白名单闸门：图片必须落在 ``config.egress_allowlist`` 的某个目录内。
+
+    失败关闭：白名单为空时拒绝一切。逐张 ``resolve()`` 后比较目录，``..``
+    穿越、前缀相近的兄弟目录、指向外部的符号链接都不算「在目录内」。
+
+    **这不是数据分类器**：白名单只防「意外把不在名单里的图发出去」，不证明
+    名单里的图可外发。真实学生作答是否可发给模型，仍须用户明确授权。
+    """
+    roots = tuple(Path(root).resolve() for root in config.egress_allowlist)
+    if not roots:
+        raise GradingError(
+            "未配置 egress_allowlist，默认拒绝把任何图片发给外部模型。"
+            "如确需外发（例如教师侧材料或合成样本），请在 config.local.json 的 "
+            "egress_allowlist 里显式写出允许的目录。"
+        )
+    for image in images:
+        resolved = Path(image).resolve()
+        if not any(resolved.is_relative_to(root) for root in roots):
+            raise GradingError(
+                f"图片不在外发白名单目录内，拒绝发送：{resolved}"
+                f"（白名单：{', '.join(str(root) for root in roots)}）"
+            )
+
+
 def call_model(config: Config, images: list[Path], *, timeout: int = 300,
                temperature: float = 0) -> str:
     """一次独立调用。不复用对话，保证每次判分互不影响。"""
+    ensure_egress_allowed(config, images)
     if not config.model_api_key:
         raise GradingError("未配置 model_api_key；判分需要显式提供模型凭据。")
     content: list[dict[str, Any]] = []
+    # 读与检查用同一个 resolve 后的路径：否则「检查 A 路径、读 B 路径」之间
+    # 文件被重指，白名单就形同虚设（TOCTOU）。
     for i, path in enumerate(images, 1):
+        resolved = Path(path).resolve()
         content.append({"type": "text", "text": f"第 {i} 页："})
-        content.append(_image_block(path))
+        content.append(_image_block(resolved))
     content.append({"type": "text", "text": build_prompt()})
 
     payload = {
