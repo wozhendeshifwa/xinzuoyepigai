@@ -345,7 +345,10 @@ def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
         while True:
             attempt += 1
             try:
-                graded.append(_grade_once(config, images, run_call, scope))
+                result = _grade_once(config, images, run_call, scope)
+                # 记下这一轮实际用的模型：两轮口径要靠它认出「权威模型那一轮」。
+                result.model = model_name or config.model_name
+                graded.append(result)
             except Exception as exc:  # noqa: BLE001 - 分类后统一进异常清单
                 transport = _is_transport_error(exc)
                 if transport and attempt <= retries:
@@ -407,7 +410,12 @@ def grade_repeated(config: Config, images: list[Path], *, runs: int = 3,
 
 #: ``unanimous``：三轮逐点必须完全一致（初始口径，最保守）。
 #: ``majority``：逐点取多数，要求至少 2/3 一致；1-1-1 的三方分歧仍判不可写。
-CONSISTENCY_POLICIES = ("unanimous", "majority")
+CONSISTENCY_POLICIES = ("unanimous", "majority", "two_round_avg")
+
+#: 两轮口径（默认）：分数差在这个值以内取平均，超过就以权威模型那一轮为准。
+TWO_ROUND_GAP = 5
+#: 权威模型。qwen3.6-flash 实测把一份满分判成 80，不能当权威；plus 与 max 的差在 1–5 分内。
+AUTHORITY_MODEL = "qwen3.7-plus"
 
 
 @dataclass
@@ -426,19 +434,78 @@ class Judgement:
         return not self.blocking
 
 
-def decide(outcome: RepeatedGradeResult, *, policy: str = "unanimous",
+def _decide_two_round_avg(outcome: RepeatedGradeResult,
+                         scope: rubric.Rubric) -> Judgement:
+    """两轮口径（默认）：分数差 ≤ ``TWO_ROUND_GAP`` 取平均，超过以 ``AUTHORITY_MODEL`` 为准。
+
+    为什么允许这样：写出去的是最终分。两轮只差一两分时，平均更接近「两个独立
+    判分者的共识」；差到 5 分以上就说明两边看到的不是同一份答案，这时不猜，直接
+    采用更稳的那个模型的结论。逐点档位不一致只留痕，不再阻止写分。
+    """
+    runs = list(outcome.runs)
+    expected_points = [p.id for p in scope.points]
+    usable = [run for run in runs
+              if all(point_id in run.points for point_id in expected_points)]
+
+    if len(usable) < 2:
+        blocking = ["unparseable_output"] if (not usable and outcome.failures) \
+            else ["insufficient_runs"]
+        representative = outcome.representative
+        return Judgement(
+            points=dict(representative.points) if representative else {},
+            confidence=dict(representative.confidence) if representative else {},
+            raw_total=representative.raw_total if representative else 0.0,
+            final_score=outcome.final_score if outcome.final_score is not None else 0,
+            blocking=blocking,
+            minority=list(outcome.disagreements),
+        )
+
+    first, second = usable[0], usable[1]
+    gap = abs(first.final_score - second.final_score)
+    authority = next((run for run in usable
+                      if getattr(run, "model", "") == AUTHORITY_MODEL), second)
+
+    if gap > TWO_ROUND_GAP:
+        chosen = authority
+        final_score = authority.final_score
+    else:
+        final_score = int((first.final_score + second.final_score) / 2 + 0.5)
+        chosen = min(usable, key=lambda run: abs(run.final_score - final_score))
+
+    confidence = dict(chosen.confidence)
+    for run in usable:
+        for question, value in run.confidence.items():
+            confidence.setdefault(question, value)
+
+    return Judgement(
+        points=dict(chosen.points),
+        confidence=confidence,
+        raw_total=chosen.raw_total,
+        final_score=final_score,
+        blocking=[],
+        minority=list(outcome.disagreements),
+    )
+
+
+def decide(outcome: RepeatedGradeResult, *, policy: str = "two_round_avg",
            rb: rubric.Rubric | None = None) -> Judgement:
     """把重复判分聚合成「写什么分 / 能不能写」。
 
-    ``majority`` 的意义：模型对个别得分点的档位有抖动，三次里两次一致通常说明
-    这个点判得稳；三方各说各话的 1-1-1 没有多数，照样不可写。分数由**多数派
-    得分点重新累加**得出，而不是照抄某一轮——否则写的分和留痕的得分点对不上。
+    ``two_round_avg``（默认，见 :func:`_decide_two_round_avg`）：两轮分数差 ≤5 取平均，
+    超过以权威模型为准，逐点分歧只留痕。
+
+    ``majority``：模型对个别得分点的档位有抖动，三次里两次一致通常说明这个点判得稳；
+    三方各说各话的 1-1-1 没有多数，照样不可写。分数由**多数派得分点重新累加**得出，
+    而不是照抄某一轮——否则写的分和留痕的得分点对不上。
     """
     if policy not in CONSISTENCY_POLICIES:
         raise ValueError(f"未知一致性口径：{policy!r}")
     scope = rb or rubric.DEFAULT
     runs = list(outcome.runs)
     blocking: list[str] = []
+
+    if policy == "two_round_avg":
+        return _decide_two_round_avg(outcome, scope)
 
     if policy == "unanimous" or not runs:
         representative = outcome.representative

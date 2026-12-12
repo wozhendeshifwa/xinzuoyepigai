@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-per-cycle", type=int, default=5,
                         help="每轮最多处理几份，默认 5（避免一轮跑几个小时）")
     parser.add_argument("--consistency", choices=grading.CONSISTENCY_POLICIES,
-                        default="majority", help="写分门槛，默认 2/3 多数")
+                        default="two_round_avg", help="写分门槛，默认 2/3 多数")
     parser.add_argument("--runs", type=int, default=report.MIN_STABILITY_RUNS,
                         help="每份重复判分次数，默认 3")
     parser.add_argument("--dry-run", action="store_true",

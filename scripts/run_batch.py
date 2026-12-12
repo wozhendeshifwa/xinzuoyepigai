@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-grade", action="store_true",
                         help="只取数与渲染，不调用模型")
     parser.add_argument("--consistency", choices=grading.CONSISTENCY_POLICIES,
-                        default="majority",
+                        default="two_round_avg",
                         help="写分门槛：unanimous=三轮逐点全一致，majority=2/3 多数（默认）")
     parser.add_argument("--only", action="append", default=[],
                         help="只处理指定 answerId（可重复），用于补判某一份")
