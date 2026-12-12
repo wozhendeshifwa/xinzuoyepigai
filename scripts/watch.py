@@ -3,8 +3,9 @@
 按 ADR-0004 的形态：**人在场**运行，不装计划任务、不无人值守。进程被杀或机器
 休眠都不会丢进度：判分结果按作答落盘，写分结论落状态文件，重启后已确认的跳过。
 
-判定口径由 ``--consistency`` 决定（默认 2/3 多数，见 ``grading.decide``）。
-没有评分细则的作业会被跳过并在日志里说明——宁可不批，也不拿错的细则去打分。
+判定口径由 ``--consistency`` 决定（默认两轮口径，见 ``grading.decide``）。
+「综合作业」不在范围内；其他作业若暂无细则，应先由代理依据教师侧材料补齐，
+本轮暂缓处理并记录，不套用别的作业细则。
 
 用法：
     python scripts/watch.py [--interval 120] [--once] [--work-id 59281099]
@@ -24,7 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from xzp import browser, config, grading, lms, pdf, report, rubric, state  # noqa: E402
+from xzp import browser, config, grading, ingest, lms, report, rubric, state  # noqa: E402
 
 import run_batch  # noqa: E402
 import write_scores  # noqa: E402
@@ -43,9 +44,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-per-cycle", type=int, default=5,
                         help="每轮最多处理几份，默认 5（避免一轮跑几个小时）")
     parser.add_argument("--consistency", choices=grading.CONSISTENCY_POLICIES,
-                        default="two_round_avg", help="写分门槛，默认 2/3 多数")
+                        default="two_round_avg", help="写分门槛，默认两轮口径")
     parser.add_argument("--runs", type=int, default=report.MIN_STABILITY_RUNS,
-                        help="每份重复判分次数，默认 3")
+                        help="每份重复判分次数，默认 2")
     parser.add_argument("--dry-run", action="store_true",
                         help="只判分不写分（判分结果仍落盘）")
     return parser
@@ -55,35 +56,11 @@ def log(message: str) -> None:
     print(f"[{datetime.now():%H:%M:%S}] {message}", flush=True)
 
 
-def ingest_one(cfg: config.Config, api: lms.Lms, work_id: str, answer_id: str,
-               row_status: str) -> dict:
-    """取一份作答：下载 PDF、渲染页。返回与 manifest 同形状的记录。"""
-    out_root = cfg.work_dir / "trial" / work_id
-    rec: dict = {"answer_id": answer_id, "work_id": work_id, "status": row_status}
-    attachments = api.get_answer_attachment(work_id, answer_id)
-    if not attachments:
-        rec.update(ok=False, reason="no_attachment")
-        return rec
-    att = attachments[0]
-    if not att.objectid:
-        rec.update(ok=False, reason="no_objectid")
-        return rec
-    try:
-        pdf_path = out_root / f"{answer_id}.pdf"
-        api.download_pdf(att.objectid, pdf_path)
-        pages = pdf.render_pages(pdf_path, out_root / f"{answer_id}_pages")
-    except Exception as exc:  # noqa: BLE001 - 单人失败不拖垮整轮
-        rec.update(ok=False, reason="attachment_unreadable", detail=str(exc)[:200])
-        return rec
-    rec.update(ok=True, objectid=att.objectid, pdf_bytes=pdf_path.stat().st_size,
-               pages=len(pages))
-    return rec
-
-
 def process_one(cfg: config.Config, api: lms.Lms, session: browser.Session,
-                work_id: str, answer_id: str, row_status: str, submit_time: str, *,
+                row: lms.SubmissionRow, *,
                 runs: int, consistency: str, dry_run: bool) -> str:
     """处理一份：取数 → 判分 → （可写）写分 + 回读。返回一句结论。"""
+    work_id, answer_id, submit_time = row.work_id, row.answer_id, row.submit_time
     out_root = cfg.work_dir / "trial" / work_id
     batch = state.BatchState(cfg.work_dir, work_id)
     rb = rubric.load(work_id)
@@ -95,7 +72,7 @@ def process_one(cfg: config.Config, api: lms.Lms, session: browser.Session,
         payload = run_batch.redecide_cache(cached, policy=consistency, rb=rb)
         run_batch._save_cache(out_root, answer_id, payload)
     else:
-        rec = ingest_one(cfg, api, work_id, answer_id, row_status)
+        rec = ingest.ingest_submission(api, row, out_root)
         if not rec.get("ok"):
             # 取不到附件也要落状态：否则每一轮都会重新去平台翻同一份，白跑。
             if not dry_run:
@@ -201,11 +178,12 @@ def _run_cycle(args: argparse.Namespace, cfg: config.Config, api: lms.Lms,
     targets = {str(work_id) for work_id in args.work_id}
     assignments = api.list_assignments_dom()
     work = [a for a in assignments
-            if a.unreviewed > 0 and (not targets or a.work_id in targets)]
+            if a.unreviewed > 0 and a.title.strip() != "综合作业"
+            and (not targets or a.work_id in targets)]
     unsupported = [a for a in work if a.work_id not in rubric.supported()]
     if unsupported:
         titles = "、".join(f"{a.title}({a.work_id})" for a in unsupported)
-        log(f"跳过没有评分细则的作业：{titles}")
+        log(f"需先制定评分细则，本轮暂缓批改：{titles}")
     work = [a for a in work if a.work_id in rubric.supported()]
     if not work:
         return 0
@@ -229,8 +207,7 @@ def _run_cycle(args: argparse.Namespace, cfg: config.Config, api: lms.Lms,
                 raise browser.BskError("会话已被回收")
             try:
                 result = process_one(
-                    cfg, api, session, assignment.work_id, row.answer_id,
-                    row.status, row.submit_time or "", runs=args.runs,
+                    cfg, api, session, row, runs=args.runs,
                     consistency=args.consistency, dry_run=args.dry_run)
             except write_scores.LoginExpired as exc:
                 log(f"会话失效，停止监听：{exc}")

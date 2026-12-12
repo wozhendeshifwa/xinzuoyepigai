@@ -26,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from xzp import browser, config, grading, lms, pdf, report, rubric  # noqa: E402
+from xzp import browser, config, grading, ingest as ingest_module, lms, report, rubric  # noqa: E402
 
 DEFAULT_RUNS = report.MIN_STABILITY_RUNS
 
@@ -94,36 +94,14 @@ def ingest(cfg: config.Config, work_id: str, limit: int) -> list[dict]:
         print(f"名单 {len(rows)} 行，待处理 {len(candidates)} 行", flush=True)
 
         for index, row in enumerate(candidates, 1):
-            rec: dict = {
-                "answer_id": row.answer_id,
-                "work_id": work_id,
-                "submit_time": row.submit_time,
-                "status": row.status,
-            }
-            try:
-                attachments = api.get_answer_attachment(work_id, row.answer_id)
-                if not attachments:
-                    rec.update(ok=False, reason="no_attachment")
-                    records.append(rec)
-                    print(f"[{index}/{len(candidates)}] {row.answer_id} 无附件", flush=True)
-                    continue
-                att = attachments[0]
-                if not att.objectid:
-                    rec.update(ok=False, reason="no_objectid")
-                    records.append(rec)
-                    continue
-                pdf_path = out_root / f"{row.answer_id}.pdf"
-                api.download_pdf(att.objectid, pdf_path)
-                pages = pdf.render_pages(pdf_path, out_root / f"{row.answer_id}_pages")
-                rec.update(ok=True, objectid=att.objectid,
-                           pdf_bytes=pdf_path.stat().st_size, pages=len(pages))
-                print(f"[{index}/{len(candidates)}] {row.answer_id} "
-                      f"{len(pages)} 页", flush=True)
-            except Exception as exc:  # noqa: BLE001 - 单人失败不拖垮整批
-                rec.update(ok=False, reason=type(exc).__name__, detail=str(exc)[:200])
-                print(f"[{index}/{len(candidates)}] {row.answer_id} 失败："
-                      f"{type(exc).__name__}", flush=True)
+            rec = ingest_module.ingest_submission(api, row, out_root)
             records.append(rec)
+            if rec.get("ok"):
+                print(f"[{index}/{len(candidates)}] {row.answer_id} "
+                      f"{rec['pages']} 页", flush=True)
+            else:
+                print(f"[{index}/{len(candidates)}] {row.answer_id} "
+                      f"取数失败：{rec['reason']}", flush=True)
             time.sleep(INGEST_GAP_S)
         return records
     finally:

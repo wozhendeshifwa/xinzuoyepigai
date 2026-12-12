@@ -458,11 +458,11 @@ class RubricTests(unittest.TestCase):
 
     def test_all_full_marks_gives_band_high(self):
         grades = {p.id: rubric.GRADE_FULL for p in rubric.POINTS}
-        self.assertEqual(rubric.score_submission(grades), rubric.BAND_HIGH)
+        self.assertEqual(rubric.DEFAULT.score(grades), rubric.BAND_HIGH)
 
     def test_all_none_gives_zero(self):
         grades = {p.id: rubric.GRADE_NONE for p in rubric.POINTS}
-        self.assertEqual(rubric.score_submission(grades), 0)
+        self.assertEqual(rubric.DEFAULT.score(grades), 0)
 
     def test_threshold_maps_to_band_low(self):
         # r 恰好 0.30 → 75 分

@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from xzp import browser, config, lms, pdf  # noqa: E402
+from xzp import browser, config, ingest, lms  # noqa: E402
 
 
 def main() -> int:
@@ -51,35 +51,9 @@ def main() -> int:
             if processed >= limit:
                 break
             started = time.monotonic()
-            rec: dict = {
-                "answer_id": row.answer_id,
-                "work_id": work_id,
-                "submit_time": row.submit_time,
-                "status": row.status,
-            }
-            try:
-                attachments = api.get_answer_attachment(work_id, row.answer_id)
-                if not attachments:
-                    rec.update(ok=False, reason="no_attachment")
-                    records.append(rec)
-                    continue
-                att = attachments[0]
-                if not att.objectid:
-                    rec.update(ok=False, reason="no_objectid")
-                    records.append(rec)
-                    continue
-                pdf_path = out_root / f"{row.answer_id}.pdf"
-                api.download_pdf(att.objectid, pdf_path)
-                pages = pdf.render_pages(pdf_path, out_root / f"{row.answer_id}_pages")
-                rec.update(
-                    ok=True,
-                    objectid=att.objectid,
-                    pdf_bytes=pdf_path.stat().st_size,
-                    pages=len(pages),
-                )
+            rec = ingest.ingest_submission(api, row, out_root)
+            if rec.get("ok"):
                 processed += 1
-            except Exception as exc:  # noqa: BLE001 - 单人失败不拖垮整批
-                rec.update(ok=False, reason=type(exc).__name__, detail=str(exc)[:200])
             rec["seconds"] = round(time.monotonic() - started, 1)
             records.append(rec)
             # 串行 + 间隔，避免对平台造成突发压力。

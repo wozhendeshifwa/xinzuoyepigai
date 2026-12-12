@@ -13,11 +13,6 @@ class PdfError(RuntimeError):
     """PDF 无法读取或页面为空。"""
 
 
-def page_count(pdf_path: Path | str) -> int:
-    with pymupdf.open(str(pdf_path)) as doc:
-        return doc.page_count
-
-
 def render_pages(pdf_path: Path | str, out_dir: Path | str,
                  dpi: int = DEFAULT_DPI) -> list[Path]:
     """逐页渲染成 PNG，返回按页序排列的路径。

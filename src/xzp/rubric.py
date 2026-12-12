@@ -118,11 +118,6 @@ def raw_score(grades: dict[str, str], points: tuple[Point, ...] = POINTS) -> flo
     return total
 
 
-def score_submission(grades: dict[str, str]) -> int:
-    """得分点档位 → 平台要写的最终整数分。"""
-    return map_to_target(raw_score(grades))
-
-
 # --------------------------------------------------------------------------- #
 # 按作业取评分细则
 # --------------------------------------------------------------------------- #
@@ -157,13 +152,9 @@ class Rubric:
         return self.map_to_target(self.raw_score(grades))
 
 
-def _builtin_default() -> Rubric:
-    return Rubric(work_id="59281099", title="第5章第2次作业", points=POINTS,
-                  full_mark=FULL_MARK)
-
-
 #: 内置细则：第5章第2次作业（手写作答、29 个得分点）。
-DEFAULT = _builtin_default()
+DEFAULT = Rubric(work_id="59281099", title="第5章第2次作业", points=POINTS,
+                 full_mark=FULL_MARK)
 
 
 def load(work_id: str | None) -> Rubric:

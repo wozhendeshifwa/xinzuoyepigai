@@ -225,16 +225,6 @@ def parse_response(text: str) -> tuple[dict[str, str], dict[str, str], str]:
     return normalized, confidence, str(data.get("notes") or "")
 
 
-def grade_pages(config: Config, images: list[Path],
-                rb: rubric.Rubric | None = None) -> GradeResult:
-    """判分一张或多张作答图（单轮）。"""
-    scope = rb or rubric.DEFAULT
-    # 细则必须进到 prompt 里：``_grade_once`` 只负责对照打分，
-    # call 不带上 rb 的话模型收到的是内置默认细则（S 编号），整份解析必然对不上。
-    return _grade_once(config, images,
-                       lambda cfg, imgs: call_model(cfg, imgs, rb=scope), scope)
-
-
 def _grade_once(config: Config, images: list[Path],
                 call: Callable[[Config, list[Path]], str],
                 rb: rubric.Rubric | None = None) -> GradeResult:

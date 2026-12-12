@@ -158,43 +158,6 @@ def sync(session: Session, *, max_tokens: int = 4000, tab_id: int | None = None)
     return data
 
 
-def observation_id(session: Session) -> str:
-    """取一次 ``sync`` 的顶层 observation_id，供后续一次性动作使用。"""
-    data = sync(session, max_tokens=600)
-    return data["observation_id"]
-
-
-def evaluate(session: Session, expression: str, *, timeout: int = 120) -> Any:
-    """在页面上下文执行 JS。
-
-    先 ``sync`` 拿最新的控制上下文（动作要求它是最新的），再用 ``--unverified``
-    跳过页面比对：学习通页头有轮播，严格观测量几乎立刻失效。脚本自己会检查
-    前置条件并在不满足时抛错。
-    """
-    data = sync(session, max_tokens=200)
-    out = _run(
-        ["evaluate", expression, "--session", session.session_id,
-         "--context", data["ctx"],
-         "--unverified", "--json", "--timeout", f"{timeout}s"],
-        timeout=timeout + 30,
-    )
-    result = json.loads(out)
-    if not result.get("ok"):
-        raise BskError(f"页面内脚本执行失败：{result.get('error')}")
-    return result.get("value")
-
-
-def current_url(session: Session) -> str:
-    return sync(session, max_tokens=200).get("url") or ""
-
-
-def navigate(session: Session, url: str, *, timeout: int = 60) -> str:
-    obs = observation_id(session)
-    out = _run(["navigate", url, "--session", session.session_id,
-                "--observation", obs, "--json"], timeout=timeout)
-    return json.loads(out).get("final_url") or url
-
-
 def step(session: Session, tab_id: int, action: str, params: dict[str, Any], *,
          until_visible: str | None = None, wait_ms: int = 8000,
          max_tokens: int = 800, timeout: int = 120,
@@ -250,11 +213,6 @@ def fill_field(session: Session, tab_id: int, selector: str, value: str,
         retries=retries)
 
 
-def press_key(session: Session, tab_id: int, key: str) -> dict[str, Any]:
-    return step(session, tab_id, "press", {"key": key}, max_tokens=200,
-                observation=True)
-
-
 def click_selector(session: Session, tab_id: int, selector: str, *,
                    until_visible: str | None = None, retries: int = 1) -> dict[str, Any]:
     return _with_retry(
@@ -265,7 +223,8 @@ def click_selector(session: Session, tab_id: int, selector: str, *,
 
 #: 页面重渲染导致的瞬时节点失效。重试一次通常就好；这不是「不明失败」，
 #: 所以对只读/幂等的动作可以重试，对提交不行（提交重试可能写两遍）。
-_TRANSIENT = ("Could not find node", "No node with given id", "Node is detached")
+_TRANSIENT = ("Could not find node", "No node with given id", "Node is detached",
+              "Previous operation is still settling")
 
 
 def _with_retry(action, *, retries: int) -> dict[str, Any]:

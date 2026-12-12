@@ -1,6 +1,6 @@
 # 自动批改学习通作业
 
-取作答 → 视觉模型判分 → 逐人写分 → 回读对账。只读链路已可跑通；**写分已实现但默认 dry-run，真实写入需用户明确授权**（见 [ADR-0005](docs/adr/0005-authorization-gate-for-real-writes.md)）。
+取作答 → 视觉模型判分 → 逐人写分 → 回读对账。用户已授权本课程除「综合作业」外所有作业按现有合理流程批改；缺细则时先依据教师侧题目与答案制定专用细则，再处理。真实写入仍须逐份回读与异常熔断（见 [ADR-0005](docs/adr/0005-authorization-gate-for-real-writes.md)）。
 
 - 术语：[GLOSSARY.md](GLOSSARY.md)
 - 架构决策：[docs/adr/](docs/adr/)
@@ -113,7 +113,7 @@ results = write.execute(
 
 给 `execute()` 注入 `state=BatchState(work_dir, work_id)` 后，状态门槛与整批中止判据（ADR-0002）生效：同版本**已确认或异常**都跳过且不发请求（异常交人，不自动重试写分）；成功后落 `CONFIRMED`、失败落 `EXCEPTION`。提交版本变化且旧版已写过、HTTP 200 登录页（会话失效）、回读整表缺行、状态落盘失败，以及连续 3 份失败熔断，均抛 `BatchAborted`（`reason` 说明原因，`results` 带中止前结果及触发项），调用方应把它写进异常清单。`dry_run=True` 时完全不碰状态文件。`summarise()` 把跳过单列，不会把已确认的跳过误报成失败。
 
-注：ADR-0002 的「整批结束再回读一次」尚未落在 `execute()` 里；真实写入仍需用户授权后由调用方补做。
+注：ADR-0002 的「整批结束再回读一次」尚未落在 `execute()` 里；实际写分入口须在逐份回读之外补做整批对账。
 
 ## 只读试运行
 
@@ -124,8 +124,10 @@ python scripts\trial_grade.py <manifest.json> --no-grade   # 只渲染，不判�
 ```
 
 `trial_ingest.py` 只做取数 + 下载 + 渲染，产出 `manifest.json`。
-`trial_grade.py` 默认会调用视觉模型；**对真实学生作答运行前必须已有外发授权**，
-未获授权时用 `--no-grade`。两者都不写平台，产出落在 `work_dir/`（已 gitignore）。
+它与 `run_batch.py --no-grade`、`watch.py` 共用同一份单人取数逻辑；
+试运行入口仍按成功取到的份数限制处理量。
+`trial_grade.py` 默认会调用视觉模型；本课程范围内的学生作答外发授权已由用户给出，
+其他课程未获授权时用 `--no-grade`。两者都不写平台，产出落在 `work_dir/`（已 gitignore）。
 
 `trial_grade.py` 默认对每份作答判 **2 轮**（`--runs N` 可调，轮次下限见
 `report.MIN_STABILITY_RUNS`），口径是 **`two_round_avg`**（ADR-0007）：
@@ -148,8 +150,8 @@ python scripts\trial_grade.py <manifest.json> --no-grade   # 只渲染，不判�
 - 学生姓名、学号、作答、成绩只在本地处理，不进 git、不进议题。
 - 发给外部模型的图片默认**一张也发不出去**：`grading.call_model()` 先查 `egress_allowlist`，越界或没配就失败关闭（ADR-0006）。
 - 本仓库**不做**「去身份后外发」：裁掉页首姓名学号不构成去身份，手写作答仍属敏感个人信息。
-  把作答发给外部模型必须由用户明确授权。
-- `bsk evaluate` 只用于只读数据抓取，不用于点击提交。
+  把作答发给外部模型必须由用户明确授权；本课程除「综合作业」外的作业已有此授权。
+- 页面读取走已登录的浏览器会话；写分只通过批阅页原生提交按钮执行。
 
 ## 目录
 
@@ -158,6 +160,7 @@ src/xzp/
   config.py    配置读取（含 BOM 容错）
   browser.py   bsk CLI 封装（会话、标签页、HTML 落盘）
   lms.py       页面解析与只读取数、附件下载
+  ingest.py    单份作答下载、渲染与取数记录
   pdf.py       PDF 逐页渲染
   rubric.py    评分细则的可执行版本与 75–98 映射
   grading.py   视觉模型调用与结构化输出解析

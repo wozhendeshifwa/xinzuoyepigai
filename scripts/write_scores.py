@@ -23,7 +23,9 @@ import json
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Callable, ContextManager, Iterator, Protocol
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -95,15 +97,6 @@ class LoginExpired(RuntimeError):
     """会话失效。ADR-0004：整批中止，不跳过单份。"""
 
 
-def _version_of(page: lms.ReviewPageState, fallback: str) -> state.SubmissionVersion:
-    if page.upload_time_stamp or page.upload_enc:
-        return state.SubmissionVersion(
-            upload_time_stamp=page.upload_time_stamp or fallback,
-            upload_enc=page.upload_enc or "",
-        )
-    return state.SubmissionVersion(upload_time_stamp=fallback, upload_enc="")
-
-
 def _read_back(session: browser.Session, url: str) -> lms.ReviewPageState:
     """重开一次批阅页，读服务端返回的当场状态（不是页面 JS 算出来的）。"""
     last: Exception | None = None
@@ -124,19 +117,96 @@ def _read_back(session: browser.Session, url: str) -> lms.ReviewPageState:
     raise last  # type: ignore[misc]
 
 
+class ScorePreparationError(RuntimeError):
+    """填分或触发总分计算失败；尚未提交。"""
+
+
+class ReviewPage(Protocol):
+    """写分决策所需的页面 interface；read_back 必须重新取服务端页面。"""
+
+    def read(self) -> lms.ReviewPageState | None: ...
+
+    def set_score_and_read_total(self, score: int) -> str | None: ...
+
+    def submit_once(self) -> str: ...
+
+    def read_back(self) -> lms.ReviewPageState: ...
+
+
+class BrowserReviewPage:
+    """生产 adapter：唯一负责浏览器动作和标签页生命周期。"""
+
+    def __init__(self, session: browser.Session, url: str):
+        self.session = session
+        self.url = url
+        self.tab: int | None = None
+
+    def close(self) -> None:
+        if self.tab is not None:
+            browser.close_tab(self.session, self.tab)
+            self.tab = None
+
+    def read(self) -> lms.ReviewPageState | None:
+        self.tab = browser.open_tab(self.session, self.url)
+        if not browser.wait_element(self.session, self.tab, SCORE_INPUT, timeout_ms=25000):
+            if _is_login_page(_page_html(self.session, self.tab)):
+                raise LoginExpired("批阅页返回登录页，会话已失效")
+            return None
+        return lms.parse_review_state(_page_html(self.session, self.tab))
+
+    def set_score_and_read_total(self, score: int) -> str | None:
+        assert self.tab is not None
+        try:
+            # 尚未提交，可在页面重渲染时重新定位分数字段。
+            browser.fill_field(self.session, self.tab, SCORE_INPUT, str(score), retries=3)
+        except browser.BskError as exc:
+            raise ScorePreparationError(f"填逐题分失败：{exc}") from exc
+        try:
+            # 失焦触发学习通计算总分。
+            browser.click_selector(self.session, self.tab, "#tmpscore", retries=3)
+        except browser.BskError as exc:
+            raise ScorePreparationError(f"触发总分计算失败：{exc}") from exc
+        values = browser.read_values(
+            self.session, self.tab, "#tmpscore", [{"key": "value", "read": "value"}])
+        return values[0]["values"].get("value") if values else None
+
+    def submit_once(self) -> str:
+        assert self.tab is not None
+        try:
+            # 写请求可能已经发出；动作失败时也绝不重试提交。
+            browser.click_selector(self.session, self.tab, SUBMIT_BUTTON, retries=0)
+        except browser.BskError as exc:
+            return str(exc)
+        return ""
+
+    def read_back(self) -> lms.ReviewPageState:
+        # 先关写入页，再开新页读取服务端状态。
+        self.close()
+        time.sleep(6)
+        return _read_back(self.session, self.url)
+
+
+@contextmanager
+def _browser_review_page(session: browser.Session, url: str) -> Iterator[ReviewPage]:
+    page = BrowserReviewPage(session, url)
+    try:
+        yield page
+    finally:
+        page.close()
+
+
 def write_one(session: browser.Session, cfg: config.Config, work_id: str,
-              answer_id: str, target: int, *, dry_run: bool) -> tuple[str, str]:
+              answer_id: str, target: int, *, dry_run: bool,
+              page_factory: Callable[[browser.Session, str], ContextManager[ReviewPage]]
+              = _browser_review_page) -> tuple[str, str]:
     """写一份并回读。返回 ``(结论, 细节)``；结论是 ``confirmed`` 或 ``exception``。"""
     url = cfg.review_work_url.format(work_id=work_id, answer_id=answer_id)
-    tab = browser.open_tab(session, url)
-    try:
-        if not browser.wait_element(session, tab, SCORE_INPUT, timeout_ms=25000):
-            if _is_login_page(_page_html(session, tab)):
-                raise LoginExpired("批阅页返回登录页，会话已失效")
+    with page_factory(session, url) as review_page:
+        page = review_page.read()
+        if page is None:
             return "exception", "批阅页没有出现分数字段（可能会话失效或页面结构变化）"
-        page = lms.parse_review_state(_page_html(session, tab))
         if page.status == STATUS_REVIEWED:
-            if target <= 0 or page.question_score.strip() == str(target):
+            if page.question_score.strip() == str(target):
                 return "confirmed", "写前已批且分值一致，未重复写入"
             return "exception", (
                 f"写前已批但分值不同（页面 {page.question_score!r}，目标 {target}），交人决定")
@@ -145,34 +215,16 @@ def write_one(session: browser.Session, cfg: config.Config, work_id: str,
                 f"状态={page.status!r} 当前分={page.question_score!r} 目标={target}")
 
         try:
-            browser.fill_field(session, tab, SCORE_INPUT, str(target))
-        except browser.BskError as exc:
-            return "exception", f"填逐题分失败：{exc}"
-        # 点总分框把焦点移走，触发逐题分的 onblur（markScoreItem）把总分算出来；
-        # 键盘 Tab 在学习通上会因观测过期被拒，点击是稳定的等价做法。
-        try:
-            browser.click_selector(session, tab, "#tmpscore")
-        except browser.BskError as exc:
-            return "exception", f"触发总分计算失败：{exc}"
-        values = browser.read_values(session, tab, "#tmpscore", [{"key": "value", "read": "value"}])
-        total = values[0]["values"].get("value") if values else None
+            total = review_page.set_score_and_read_total(target)
+        except ScorePreparationError as exc:
+            return "exception", str(exc)
         if total != str(target):
             # 总分没有跟着逐题分走就绝不提交：宁可报异常，也不写一个错的分数。
             return "exception", f"总分未随逐题分更新（tmpscore={total!r}，目标 {target}）"
 
-        submit_error = ""
-        try:
-            # 提交动作不重试：请求可能已经发出，重试等于写两遍。
-            browser.click_selector(session, tab, SUBMIT_BUTTON, retries=0)
-        except browser.BskError as exc:
-            submit_error = str(exc)
-        # 页面自己发请求并跳转；给足时间再回读，避免读到提交前的页面。
-        time.sleep(6)
-    finally:
-        browser.close_tab(session, tab)
-
-    # 无论提交动作报了什么，都以回读结果为准：这是唯一能证明「平台到底收没收到」的证据。
-    back = _read_back(session, url)
+        submit_error = review_page.submit_once()
+        # 动作报错时也先回读；接口约定 read_back 会重新载入服务端页面。
+        back = review_page.read_back()
     if back.status != STATUS_REVIEWED:
         return "exception", (
             f"提交后回读状态={back.status!r}，未变已批"
