@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -108,7 +109,7 @@ def call_model(config: Config, images: list[Path], *, timeout: int = 300,
     payload = {
         "model": config.model_name,
         "messages": [{"role": "user", "content": content}],
-        "max_tokens": 2000,
+        "max_tokens": 4000,
         "temperature": temperature,
     }
     req = request.Request(
@@ -129,6 +130,9 @@ def call_model(config: Config, images: list[Path], *, timeout: int = 300,
         raise GradingError(f"模型响应结构异常：{str(data)[:200]}") from exc
 
 
+_POINT_PAIR = re.compile(r'"([Qq]?\d+(?:\.\d+)*)"\s*:\s*"(full|partial|none)"')
+
+
 def parse_response(text: str) -> tuple[dict[str, str], dict[str, str], str]:
     """从模型输出里取 ``points`` / ``confidence`` / ``notes``。"""
     cleaned = text.strip()
@@ -137,12 +141,34 @@ def parse_response(text: str) -> tuple[dict[str, str], dict[str, str], str]:
         cleaned = cleaned.split("\n", 1)[1] if "\n" in cleaned else cleaned
     start = cleaned.find("{")
     end = cleaned.rfind("}")
-    if start < 0 or end <= start:
+    if start < 0:
         raise GradingError(f"模型输出里没有 JSON 对象：{text[:200]}")
+    if end <= start:
+        # 连闭合的大括号都没有 = 输出被截断，按已写出的键值捡。
+        salvaged = {m.group(1): m.group(2) for m in _POINT_PAIR.finditer(cleaned)}
+        if len(salvaged) < 3:
+            raise GradingError(f"模型输出被截断且捡不回得分点：{text[:200]}")
+        data = {"points": salvaged, "confidence": {},
+                "notes": "（输出被截断，按已解析部分判分）"}
+        points = data.get("points")
+        if not isinstance(points, dict) or not points:
+            raise GradingError("模型输出缺少 points")
+        return (
+            {k: str(v).lower() for k, v in points.items()},
+            {},
+            str(data.get("notes") or ""),
+        )
     try:
         data = json.loads(cleaned[start:end + 1])
     except json.JSONDecodeError as exc:
-        raise GradingError(f"模型输出不是合法 JSON：{exc}") from exc
+        # 输出被截断时（34 个得分点容易撞上输出上限）整段 JSON 不合法，
+        # 但已经写出的 "编号": "档位" 仍然可信：用正则把完整的键值捡回来，
+        # 缺的键交给上层按 missing_points 处理，不整份丢掉。
+        salvaged = {m.group(1): m.group(2) for m in _POINT_PAIR.finditer(cleaned)}
+        if len(salvaged) < 3:
+            raise GradingError(f"模型输出不是合法 JSON：{exc}") from exc
+        data = {"points": salvaged, "confidence": {},
+                "notes": "（输出被截断，按已解析部分判分）"}
 
     points = data.get("points")
     if not isinstance(points, dict) or not points:

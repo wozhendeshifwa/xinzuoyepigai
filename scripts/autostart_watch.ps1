@@ -57,7 +57,18 @@ function Test-BrowserConnected {
     } catch { return $false }
 }
 
+function Stop-StaleWatchers {
+    # 任务被结束或上次崩溃可能留下孤儿 watch.py，先清掉，避免两份同时判分写分。
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like "*scripts\watch.py*" } |
+        ForEach-Object {
+            Write-Log "清理遗留的 watch.py（pid=$($_.ProcessId)）"
+            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+}
+
 Write-Log "=== 自动批改启动（pid=$PID）==="
+Stop-StaleWatchers
 
 while ($true) {
     # 1) daemon：没有就以本进程为父进程拉起来
@@ -77,7 +88,7 @@ while ($true) {
     }
 
     # daemon 空闲十分钟会自己退出；判分一次要几分钟，期间没有 bsk 调用，
-    # 所以每 3 分钟戳一下，别让它在判分中途死掉。
+    # 所以每 3 分钟戳一下，别让它在判分途中死掉。
     if (-not (Get-Job -Name "bsk-keepalive" -ErrorAction SilentlyContinue)) {
         Start-Job -Name "bsk-keepalive" -ScriptBlock {
             $env:BSK_AUTO_START = "0"
@@ -107,7 +118,7 @@ while ($true) {
         continue
     }
 
-    # 4) 跑监听；退出码 2 = 登录态失效，等人工重新登录
+    # 4) 跑监听；退出码 2 = 登录态失效，3 = daemon 掉了
     Write-Log "启动 watch.py"
     Push-Location $repo
     & $py "scripts\watch.py" --interval 120 --max-per-cycle 5 2>&1 |
@@ -119,6 +130,9 @@ while ($true) {
     if ($code -eq 2) {
         Write-Log "登录态失效：请重新登录教师账号后重启本任务。30 分钟后自动重试"
         Start-Sleep -Seconds 1800
+    } elseif ($code -eq 3) {
+        Write-Log "daemon 掉了，重建后立刻重试"
+        Start-Sleep -Seconds 15
     } else {
         Start-Sleep -Seconds 60
     }
