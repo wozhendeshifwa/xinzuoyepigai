@@ -95,9 +95,12 @@ def call_model(config: Config, images: list[Path], *, timeout: int = 300,
     if not config.model_api_key:
         raise GradingError("未配置 model_api_key；判分需要显式提供模型凭据。")
     content: list[dict[str, Any]] = []
+    # 读与检查用同一个 resolve 后的路径：否则「检查 A 路径、读 B 路径」之间
+    # 文件被重指，白名单就形同虚设（TOCTOU）。
     for i, path in enumerate(images, 1):
+        resolved = Path(path).resolve()
         content.append({"type": "text", "text": f"第 {i} 页："})
-        content.append(_image_block(path))
+        content.append(_image_block(resolved))
     content.append({"type": "text", "text": build_prompt()})
 
     payload = {

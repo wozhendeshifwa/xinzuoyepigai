@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -79,6 +80,41 @@ class EgressGuardTests(unittest.TestCase):
             sneaky = root / ".." / "secret.png"
             with self.assertRaises(grading.GradingError):
                 grading.ensure_egress_allowed(_config((root,)), [sneaky])
+
+    @unittest.skipUnless(sys.platform == "win32", "junction 是 Windows 特性")
+    def test_junction_pointing_outside_is_rejected(self):
+        # Windows 建 junction 不需要管理员权限，是符号链接的等价绕过手法。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "allow"
+            root.mkdir()
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            image = outside / "page.png"
+            image.write_bytes(b"x")
+            junction = root / "escape"
+            result = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+                capture_output=True,
+            )
+            if result.returncode != 0:
+                self.skipTest(f"本机无法创建 junction：{result.stderr!r}")
+            with self.assertRaises(grading.GradingError):
+                grading.ensure_egress_allowed(_config((root,)), [junction / "page.png"])
+
+    def test_read_uses_resolved_path_not_original(self):
+        """call_model 读的是 resolve 后的路径，检查与读取不会指向不同文件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "teacher"
+            root.mkdir()
+            image = root / "page.png"
+            image.write_bytes(b"x")
+            with mock.patch("xzp.grading._image_block", return_value={}) as block:
+                with mock.patch("xzp.grading.request.urlopen"):
+                    try:
+                        grading.call_model(_config((root,)), [image])
+                    except Exception:
+                        pass
+            block.assert_called_once_with(image.resolve())
 
     def test_call_model_checks_allowlist_before_any_network(self):
         """越界时必须在读文件/发请求之前就失败。"""
