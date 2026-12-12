@@ -16,8 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from xzp import config, grading  # noqa: E402
 
-SAMPLES = Path(r"<本机工作目录>\synthetic")
-RAW_OUT = Path(r"<本机工作目录>\raw_calls")
+SAMPLES = Path(__file__).resolve().parents[1] / "work.local" / "synthetic"
+RAW_OUT = Path(__file__).resolve().parents[1] / "work.local" / "raw_calls"
 REPO = Path(__file__).resolve().parents[1]
 DATA_OUT = REPO / "docs" / "research" / "vision-experiment-data.json"
 
@@ -25,13 +25,10 @@ ROUNDS = 3
 
 
 def main() -> int:
-    key_file = Path(r"<本机工作目录>\api_key.txt")
-    if not key_file.exists():
-        print("缺少 api_key.txt（仅本地，勿入库）")
-        return 2
     cfg = config.load_config()
-    cfg = config.Config(**{**cfg.__dict__,
-                           "model_api_key": key_file.read_text(encoding="utf-8").strip()})
+    if not cfg.model_api_key:
+        print("缺少 model_api_key：请在 config.local.json 填好后重试（勿入库）")
+        return 2
 
     truth = json.loads((SAMPLES / "truth.json").read_text(encoding="utf-8"))
     RAW_OUT.mkdir(parents=True, exist_ok=True)
