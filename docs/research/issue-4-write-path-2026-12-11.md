@@ -111,4 +111,4 @@
 
 ## 来源边界
 
-一手材料：本机页面快照 `C:\Users\27263\hw_local_work\review-work.html`（369787 字节，单次真实会话保存）、成绩导出 `C:\Users\27263\hw_local_work\grades_export.xlsx`（openpyxl 读取；单元格为坏中文编码，本文件已转述为英文/占位符）、旧项目快照 `...\work\local_snapshot\scripts\{cx.py,client.py,template.py,emit.py,roster.py,watch_ch3.py}` 及其 `docs/agents/xuexitong-api.md`。以上均为**本机只读**证据；平台接口与限速会随版本变化，本文件不构成对现网行为的保证。
+一手材料：本机页面快照 `<本机工作目录>\review-work.html`（369787 字节，单次真实会话保存）、成绩导出 `<本机工作目录>\grades_export.xlsx`（openpyxl 读取；单元格为坏中文编码，本文件已转述为英文/占位符）、旧项目快照 `...\work\local_snapshot\scripts\{cx.py,client.py,template.py,emit.py,roster.py,watch_ch3.py}` 及其 `docs/agents/xuexitong-api.md`。以上均为**本机只读**证据；平台接口与限速会随版本变化，本文件不构成对现网行为的保证。

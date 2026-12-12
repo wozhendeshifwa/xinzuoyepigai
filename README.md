@@ -24,7 +24,7 @@
    本机推荐直接用 DSH 自带的解释器，它已装齐依赖：
 
    ```powershell
-   $py = "C:\Users\27263\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
+   $py = "<DSH 安装目录>\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
    & $py -m unittest discover -s tests -v
    ```
 

@@ -21,7 +21,7 @@ FONT_CANDIDATES = (
     r"C:\Windows\Fonts\STKAITI.TTF",
     r"C:\Windows\Fonts\simfang.ttf",
 )
-OUT = Path(r"C:\Users\27263\hw_local_work\synthetic")
+OUT = Path(__file__).resolve().parents[1] / "work.local" / "synthetic"
 W, H = 1240, 1650
 
 

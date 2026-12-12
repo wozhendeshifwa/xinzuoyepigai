@@ -8,3 +8,11 @@ config.local.json
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# 本地判分产物：作答图、报告、成绩表等，绝不入库
+*.png
+*.jpg
+*.pdf
+*.xlsx
+*_pages/
+report.md

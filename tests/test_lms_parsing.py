@@ -204,13 +204,13 @@ class RealMarkListRowTests(unittest.TestCase):
         self.assertTrue(rows[0].has_submission)
 
     def test_createid_is_not_mistaken_for_answer_id(self):
-        # 行上还有 createid="412996597"，它不是 answerId；没有 ul id 也没有
+        # 行上还有 createid="777777701"，它不是 answerId；没有 ul id 也没有
         # workAnswerId 时必须解析成空，而不是把 createid 当作 answerId 去取页面。
         html = _fixture("mark_list_row.html").replace(' id="33333333"', "")
         html = html.replace("&amp;workAnswerId=33333333", "")
         rows = parse_mark_list(html, "44444444")
         self.assertEqual(rows[0].answer_id, "")
-        self.assertNotEqual(rows[0].answer_id, "412996597")
+        self.assertNotEqual(rows[0].answer_id, "777777701")
 
     def test_unknown_status_text_fails_closed(self):
         # 出现没见过的状态文案时按「不可评分」处理，不让未交的混进来；
@@ -267,7 +267,7 @@ class AssignmentListTests(unittest.TestCase):
 
     def test_mark_entry_id_is_the_assignment_db_id(self):
         self.assertEqual(self.rows[0].db_id, "600000006")
-        self.assertEqual(self.rows[1].db_id, "138127003")
+        self.assertEqual(self.rows[1].db_id, "600000007")
 
     def test_counts_come_from_unreview_submitted_unsubmitted(self):
         first, second = self.rows

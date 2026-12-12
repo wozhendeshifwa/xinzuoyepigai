@@ -20,4 +20,4 @@
 
 ## 来源边界
 
-旧项目快照位于 `C:\Users\27263\Documents\Codex\2026-11-25\wayfinder-wayfinder-https-github-com-wozhendeshifwa\work\local_snapshot`。其学生数据未读取或复制到本文件。以上接口事实随平台版本可能变化，当前仅适合作为新项目的候选路线。
+旧项目快照位于 `<旧项目本机快照>\work\local_snapshot`。其学生数据未读取或复制到本文件。以上接口事实随平台版本可能变化，当前仅适合作为新项目的候选路线。

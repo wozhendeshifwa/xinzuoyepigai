@@ -5,7 +5,7 @@
 ## 已证实的范围
 
 - 此前对一份三页手写作业的 `qwen3.8-max` 调用成功，题号和若干手写步骤可读，模型也输出了“中”“低”或看不清的提示。这证明**视觉链路可用**，但只是单份试验，不能推断批量识别准确率或安全写分阈值。[模型接口议题的第一手试验记录](https://github.com/wozhendeshifwa/xinzuoyepigai/issues/2#issuecomment-7581094997)
-- 旧项目源码在相同图像、`temperature=0` 的两次判分中，记录某题出现 5 分与 10 分的差异，并实现了逐题多次采样与分歧标记。因此 `temperature=0` 不能作为“可复现”的保证。本机旧项目快照 `C:\Users\27263\Documents\Codex\2026-11-25\wayfinder-wayfinder-https-github-com-wozhendeshifwa\work\local_snapshot\scripts\judge.py:205-247`。这是旧作业、旧模型链路的历史观察，不是新项目的可靠性测量。
+- 旧项目源码在相同图像、`temperature=0` 的两次判分中，记录某题出现 5 分与 10 分的差异，并实现了逐题多次采样与分歧标记。因此 `temperature=0` 不能作为“可复现”的保证。本机旧项目快照 `<旧项目本机快照>\work\local_snapshot\scripts\judge.py:205-247`。这是旧作业、旧模型链路的历史观察，不是新项目的可靠性测量。
 - 本机有一份三页手写 PDF 样本，但它带有学生身份及作答信息；当前仓库的 `.scratch/probe_vision.py` 所指向的临时三张 PNG 已不存在，当前进程也没有 `BAILIAN_KEY` 环境变量。不能将该脚本视作可复现实验记录。
 
 ## 本轮重复实验（用户明确授权后）
